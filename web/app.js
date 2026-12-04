@@ -89,6 +89,7 @@ function refreshDirty() {
   $('save-button').disabled = $('discard-button').disabled = $('button-editor-fields').disabled = saving;
   $('save-macro').disabled = $('discard-macro').disabled = $('macro-editor-fields').disabled = saving;
   $('duplicate-macro').disabled = saving || macroDeleting || config?.macros.length >= maxMacros;
+  renderSettingsSummaries();
 }
 function setDirty() { refreshDirty(); }
 function saveControls(label, hasEdits, apply, undo, id = '') {
@@ -232,6 +233,45 @@ function renderAll() {
   }
   refreshDirty();
   checkInputFocus();
+}
+function renderSettingsSummaries() {
+  if (!saved) return;
+  const pending = edits => edits ? ' · 未保存' : '';
+  const channels = saved.channels.map((channel, i) => `KEY${i+1} ${channelUnit(channel.mode)}`);
+  setText('live-summary', [...channels, `電源OFF ${saved.acc.thresholdMv} mV`].join(' · ') +
+    pending(changed('channels') || changed('acc')));
+  setText('general-summary', `${saved.name} · キー送信 ${saved.outputEnabled ? 'ON' : 'OFF'}` +
+    pending(settingsGroups.general[1].some(changed)));
+
+  const wifi = currentStatus;
+  const wifiState = wifi?.wifiState;
+  const wifiLabel = wifi?.wifiConnected ? '接続済み' :
+    ({connecting:'接続中', getting_ip:'IP取得中', failed:'接続失敗'}[wifiState] || '未接続');
+  const wifiName = (wifi?.wifiConnected && wifi.wifiConnectedSsid) || saved.ssid;
+  const wifiSummary = wifiName ? `${wifiName}${wifiProfiles.length > 1 ? ' ほか'+(wifiProfiles.length-1)+'件' : ''} · ${wifiLabel}` :
+    wifi ? '接続先未設定' : '確認中';
+  setText('wifi-summary', wifiSummary + ($('wifi-status-wait').hidden ? '' : ' · 通信待ち') + pending(wifiDirty));
+  setText('ble-summary', `${saved.ble.name} · ${$('ble-state').textContent}` + pending(changed('ble')));
+
+  const firmware = currentStatus?.firmware;
+  const firmwareState = firmware?.bootChecking ? '起動確認中' : ({checking:'更新確認中',
+    available:`更新あり ${firmware?.availableVersion ?? ''}`, downloading:'ダウンロード中',
+    verifying:'検証中', restarting:'再起動中', failed:'更新エラー'}[firmware?.stage]);
+  setText('firmware-summary', firmware ? [firmware.version, firmwareState].filter(Boolean).join(' · ') : '確認中');
+  setText('backup-summary', previewingConfig ? '読み込んだ設定の適用待ち' : '設定の書き出し・復元・再起動');
+}
+function openSettings(button) {
+  const dialog = $('settings-dialog');
+  if (dialog.open) return;
+  for (const panel of $('settings-panels').children) panel.hidden = panel.id !== button.dataset.setting+'-panel';
+  setText('settings-title', button.querySelector('strong').textContent);
+  $('message').hidden = true;
+  $('settings-header').append($('input-mode-help'), $('message'));
+  $('settings-actions').prepend($('stop'));
+  button.focus();
+  dialog.showModal();
+  $('settings-panels').scrollTop = 0;
+  if (monitorOpen()) void poll();
 }
 function renderBleFields() {
   $('ble-fields').replaceChildren(
@@ -1095,7 +1135,7 @@ function pruneChart(data, now) {
   if (oldest!==0) data.splice(0,oldest===-1?data.length:oldest);
 }
 function drawChart(i, now = chartClock ? chartClock.at + performance.now() - chartClock.receivedAt : performance.now()) {
-  const canvas=$('chart-'+i);if(!canvas||activeTab!=='settings')return;
+  const canvas=$('chart-'+i);if(!canvas||!monitorOpen())return;
   const rect=canvas.getBoundingClientRect();if(!rect.width)return;
   const ratio=Math.min(window.devicePixelRatio||1,2),width=rect.width,height=170;
   const pixelsWide=Math.round(width*ratio),pixelsHigh=Math.round(height*ratio);
@@ -1166,7 +1206,7 @@ function acceptReadings(s) {
       renderLearning();
     },freshReadingMs-age+1);
   }
-  if (activeTab!=='settings') return;
+  if (!monitorOpen()) return;
   for (const [deviceAt,...voltages] of s.history ?? []) appendChartPoint(deviceAt,voltages);
   if (chartCursor === null && age < freshReadingMs) appendChartPoint(s.sampleAtMs,[...s.readings.map(r=>r.mv),s.powerMv]);
   if (monitorActive()) {
@@ -1482,7 +1522,7 @@ function activeInputField() {
   const active = document.activeElement;
   const field = fieldKeyboard.contains(active) ? keyboardField : active;
   if (field?.matches('#workspace input:is([type="text"], [type="password"], [type="number"], :not([type])), #workspace textarea') &&
-      !field.disabled && !field.readOnly && !field.closest('[hidden]')) return field;
+      !field.disabled && !field.readOnly && !field.closest('[hidden], dialog:not([open])')) return field;
   return null;
 }
 function checkInputFocus() {
@@ -1558,7 +1598,8 @@ function typeFieldKey(letter) {
   field.setRangeText(letter, start, end, 'end');
   field.dispatchEvent(new Event('input', {bubbles:true}));
 }
-function monitorActive() { return activeTab==='settings' && liveMonitorVisible; }
+function monitorOpen() { return $('settings-dialog').open && !$('live-panel').hidden; }
+function monitorActive() { return monitorOpen() && liveMonitorVisible; }
 function wantsLiveReadings() { return !samplingPaused && (monitorActive() || ($('learn-dialog').open && !capturedReading)); }
 function schedulePoll(failed) {
   clearTimeout(pollTimer);
@@ -1588,10 +1629,10 @@ async function poll(force = true) {
       return;
     }
     lastStatusAt = pollStartedAt;
-    const includeLogs=activeTab==='settings' && $('operation-log').open;
+    const includeLogs=monitorOpen() && $('operation-log').open;
     const params = new URLSearchParams();
     if (!includeLogs) params.set('logs','0');
-    if (activeTab==='settings' && chartCursor!==null) params.set('after',chartCursor);
+    if (monitorOpen() && chartCursor!==null) params.set('after',chartCursor);
     const query = params.toString();
     const s=await api(query ? 'status?'+query : 'status');
     if (document.hidden) return;
@@ -1606,6 +1647,7 @@ async function poll(force = true) {
       $('connection').className='badge warn';
       renderFirmware(currentStatus);
       renderBle(currentStatus);
+      renderSettingsSummaries();
       return;
     }
     currentStatus=s;
@@ -1621,6 +1663,7 @@ async function poll(force = true) {
     wifiStatus(s);
     renderFirmware(s);
     renderBle(s);
+    renderSettingsSummaries();
   } catch(error) {
     failed = true;
     clearTimeout(readingTimer);
@@ -1636,6 +1679,7 @@ async function poll(force = true) {
       $('connection').className='badge warn';
       $('wifi-connection-state').classList.add('stale');
       $('wifi-status-wait').hidden = false;
+      renderSettingsSummaries();
     }
   } finally {
     polling=false;
@@ -1722,7 +1766,20 @@ for(const button of document.querySelectorAll('nav button'))button.addEventListe
   checkInputFocus();
   poll();
 });
-$('operation-log').addEventListener('toggle',()=>{if ($('operation-log').open) poll();});
+for (const button of document.querySelectorAll('[data-setting]')) {
+  button.addEventListener('click',()=>openSettings(button));
+}
+$('close-settings').addEventListener('click',()=>$('settings-dialog').close());
+$('settings-dialog').addEventListener('close',()=>{
+  if ($('settings-dialog').open) return;
+  const toolbar = document.querySelector('#workspace > .toolbar');
+  toolbar.append($('stop'));
+  toolbar.after($('input-mode-help'));
+  $('workspace').after($('message'));
+  checkInputFocus();
+  schedulePoll(false);
+});
+$('operation-log').addEventListener('toggle',()=>{if (monitorOpen() && $('operation-log').open) poll();});
 $('stop').addEventListener('click',()=>run(async()=>{note((await api('stop','POST')).message);await poll();}));
 $('stop-button-test').addEventListener('click',async()=>{
   try { buttonFeedback((await api('stop','POST')).message); await poll(); }
@@ -1818,7 +1875,7 @@ window.addEventListener('beforeunload',event=>{if(hasChanges()){event.preventDef
 if ('IntersectionObserver' in window) {
   new IntersectionObserver(([entry])=>{
     liveMonitorVisible=entry.isIntersecting;
-    if (liveMonitorVisible) poll(false);
+    if (monitorActive()) poll(false);
   }).observe($('live-cards'));
 }
 window.addEventListener('resize',()=>{if (liveMonitorVisible && !document.hidden) for(let i=0;i<histories.length;i++)drawChart(i);});

@@ -33,13 +33,35 @@
 <ul id="macro-list" class="assignment-list" aria-label="機能一覧"></ul>
 <details class="panel"><summary>iPadへのキー登録</summary>
 <p>「フルキーボードアクセス → コマンド」でキーを登録します。同じiPadなら「5秒後に送信」を使います。</p></details></section>
-<section id="tab-settings" hidden><h2>本体と接続の設定</h2><section class="panel">
-  <h3>入力のライブモニター</h3>
+<section id="tab-settings" hidden>
+  <h2>本体設定</h2>
+  <ul class="assignment-list settings-list" aria-label="本体設定の項目">
+    <li><button type="button" class="secondary" data-setting="live" aria-haspopup="dialog"><strong>入力のライブモニター</strong><span id="live-summary" class="muted"></span></button></li>
+    <li><button type="button" class="secondary" data-setting="general" aria-haspopup="dialog"><strong>動作設定</strong><span id="general-summary" class="muted"></span></button></li>
+    <li><button type="button" class="secondary" data-setting="wifi" aria-haspopup="dialog"><strong>Wi-Fi接続</strong><span id="wifi-summary" class="muted"></span></button></li>
+    <li><button type="button" class="secondary" data-setting="ble" aria-haspopup="dialog"><strong>Bluetooth接続</strong><span id="ble-summary" class="muted"></span></button></li>
+    <li><button type="button" class="secondary" data-setting="firmware" aria-haspopup="dialog"><strong>ファームウェア更新</strong><span id="firmware-summary" class="muted"></span></button></li>
+    <li><button type="button" class="secondary" data-setting="backup" aria-haspopup="dialog"><strong>バックアップとメンテナンス</strong><span id="backup-summary" class="muted"></span></button></li>
+  </ul>
+</section>
+<dialog id="settings-dialog" class="assignment-dialog" aria-labelledby="settings-title">
+  <div class="assignment-editor">
+    <div id="settings-header" class="editor-header">
+      <div class="card-heading">
+        <h2 id="settings-title"></h2>
+        <div id="settings-actions" class="dialog-actions">
+          <button id="close-settings" type="button" class="secondary" autofocus>閉じる</button>
+        </div>
+      </div>
+    </div>
+    <div id="settings-panels" class="editor-scroll editor-fields">
+<section id="live-panel" hidden>
   <p id="live-connection" class="muted" role="status">測定待ち</p>
   <div id="live-cards" class="two-col"></div>
   <details id="operation-log"><summary>接続と操作ログ</summary><p id="network-status"></p><p id="learn-status" class="muted"></p><ol id="logs" class="logs"></ol></details>
 </section>
-<div class="two-col"><section class="panel"><h3>動作設定</h3><div id="general-fields" class="fields"></div><div id="general-save"></div><p class="muted">初回は校正を完了し、未押下で何も認識されないことを確認してからキー送信を有効にしてください。</p></section><section class="panel" id="wifi-panel"><h3>Wi-Fi接続</h3><p>2.4GHzの接続先を8件まで登録できます。上から順に試し、接続できたWi-Fiを使います。</p>
+<section id="general-panel" hidden><div id="general-fields" class="fields"></div><div id="general-save"></div><p class="muted">初回は校正を完了し、未押下で何も認識されないことを確認してからキー送信を有効にしてください。</p></section>
+<section id="wifi-panel" hidden><p>2.4GHzの接続先を8件まで登録できます。上から順に試し、接続できたWi-Fiを使います。</p>
 <p id="wifi-saved-state" class="save-state">保存状態を確認しています…</p>
 <ol id="wifi-saved-profiles" aria-label="保存済みSSIDと接続順" hidden></ol>
 <p id="wifi-connection-state" class="connection-state">接続状態を確認しています…</p>
@@ -56,8 +78,8 @@
 <div class="actions"><button id="save-wifi" type="submit">Wi-Fi設定を保存して接続</button><button id="cancel-wifi" type="button" class="secondary" disabled>変更を取り消す</button><button id="wifi-reconnect" type="button" class="secondary">保存した設定で再接続</button></div></form>
 <p id="wifi-feedback" class="form-feedback" role="status">Wi-Fi設定を入力し、保存してください。</p>
 <p class="muted">保存済みSSIDのパスワードを変えない場合は、パスワード欄を空にして保存できます。</p></section>
-<section class="panel" id="ble-panel">
-  <div class="card-heading"><h3>Bluetooth接続</h3><span id="ble-state" class="badge">確認中</span></div>
+<section id="ble-panel" hidden>
+  <p><span id="ble-state" class="badge">確認中</span></p>
   <dl class="ble-details">
     <div><dt>接続受付</dt><dd id="ble-advertising">—</dd></div>
     <div><dt>暗号化</dt><dd id="ble-encryption">—</dd></div>
@@ -70,8 +92,7 @@
   <div id="ble-save"></div>
   <div class="actions"><button type="button" id="reconnect-ble" class="secondary" disabled>再接続</button><button type="button" id="forget-ble" class="secondary" disabled>ペアリングを削除して再起動</button></div>
 </section>
-<section class="panel" id="firmware-panel">
-  <h3>ファームウェア更新</h3>
+<section id="firmware-panel" hidden>
   <p>更新元 <strong id="firmware-repository">—</strong></p>
   <p>現在のバージョン <strong id="firmware-version">—</strong></p>
   <p id="firmware-available" hidden></p>
@@ -81,7 +102,7 @@
   <p id="firmware-request-feedback" class="form-feedback error" role="status" hidden></p>
   <p class="muted">更新の確認・実行中はBluetooth操作を一時停止します。停車中に、電源を入れたまま操作してください。</p>
 </section>
-<section class="panel" id="backup-panel"><h3>バックアップとメンテナンス</h3>
+<section id="backup-panel" hidden>
   <div class="actions vertical"><button id="backup" class="secondary">保存済み設定をJSONでダウンロード</button><label class="file-label">JSONを読み込んで編集<input id="restore-file" type="file" accept=".json,application/json"></label><button id="reset-functions" class="secondary">機能のプリセットを初期値に戻す</button><button id="load-defaults" class="secondary">参考プリセットを編集画面へ読み込む</button></div>
   <div id="config-preview" hidden>
     <p class="save-state" role="status">読み込んだ設定を編集中です。</p>
@@ -89,7 +110,10 @@
   </div>
   <div class="actions vertical"><button id="reboot" class="secondary">本体を再起動</button><button id="reset" class="danger">入力・Wi-Fi設定を初期化</button></div>
   <p class="muted">JSONにWi-Fiパスワードは含まれません。復元時は現在のWi-Fi接続を維持します。</p>
-</section></div></section>
+</section>
+    </div>
+  </div>
+</dialog>
 <dialog id="button-dialog" class="assignment-dialog" aria-labelledby="button-title" closedby="none">
   <div class="assignment-editor">
     <div class="editor-header">

@@ -177,6 +177,20 @@ dialog::backdrop {
   text-align: start;
   overflow-wrap: anywhere;
 }
+.settings-list { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@media (max-width: 800px) {
+  .settings-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 520px) {
+  .settings-list { grid-template-columns: minmax(0, 1fr); }
+}
+.settings-list button {
+  display: grid;
+  align-content: start;
+  gap: 3px;
+  height: 100%;
+}
+.settings-list button .muted { font-weight: 400; }
 #wifi-networks {
   grid-template-columns: minmax(0, 1fr);
   max-height: 45vh;
@@ -236,6 +250,19 @@ dialog::backdrop {
 }
 .editor-header .card-heading { margin: 0; flex-wrap: wrap; }
 .editor-header .form-feedback { margin: 10px 0 0; }
+#settings-header .input-mode-help { margin: 10px 0 0; }
+#settings-title { overflow-wrap: anywhere; }
+#settings-panels > section > :last-child { margin-bottom: 0; }
+#settings-dialog #message {
+  position: static;
+  transform: none;
+  max-width: none;
+  margin-top: 10px;
+  padding: 8px 12px;
+  box-shadow: none;
+  font-size: .9rem;
+  overflow-wrap: anywhere;
+}
 #delete-macro, #delete-button { margin-top: 12px; }
 #button-fields { display: grid; gap: 14px; }
 #button-fields > p { margin: 0; }

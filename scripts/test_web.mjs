@@ -266,6 +266,11 @@ try{
   }
   await call('Page.enable');await call('Runtime.enable');
   await call('Page.addScriptToEvaluateOnNewDocument',{source:`globalThis.openButtonRow=id=>document.querySelector('#button-list [data-button-id="'+id+'"]').click();
+  globalThis.chooseSetting=id=>{
+    if(document.getElementById('settings-dialog').open) document.getElementById('close-settings').click();
+    document.querySelector('[data-tab="settings"]').click();
+    document.querySelector('[data-setting="'+id+'"]').click();
+  };
   globalThis.fill=(root,label,value)=>{
     const node=[...document.querySelector(root).querySelectorAll('label')]
       .find(x=>x.firstChild?.textContent===label)?.querySelector('input');
@@ -328,12 +333,27 @@ try{
   await evaluate(`document.getElementById('stop').click()`);
   await wait('document.getElementById("stop").hidden');
   check(stopStartsHidden && stopRequests===1 && !macroBusy,'the stop button appears only during a send and cancels it');
-  await evaluate(`document.querySelector('[data-tab="settings"]').click()`);
-  await wait('document.getElementById("metric-0-0").textContent==="3,890" && liveMonitorVisible && document.getElementById("chart-0").width>300');
+  await evaluate(`document.querySelector('[data-tab="settings"]').click();document.getElementById('message').hidden=true;`);
+  check(await evaluate(`{
+    const rows = [...document.querySelectorAll('#tab-settings button')];
+    rows.length===6 && rows.every(row=>row.getAttribute('aria-haspopup')==='dialog' && row.querySelector('.muted').textContent) &&
+      !document.querySelector('#tab-settings input, #tab-settings canvas') && !document.getElementById('settings-dialog').open;
+  }`),'device settings show six items and their summaries before opening details');
+  let shot=await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});await writeFile(join(output,'desktop.png'),Buffer.from(shot.data,'base64'));
+  await evaluate(`document.querySelector('[data-setting="live"]').click()`);
+  await wait('document.getElementById("metric-0-0").textContent==="3,890" && liveMonitorVisible');
   check(await evaluate(`{
     const charts = [...document.querySelectorAll('#live-cards canvas')];
-    charts.length===3 && charts.every(chart=>chart.width>300) && document.getElementById('power-voltage').textContent==='2.410 V';
-  }`),'settings displays the latest GPIO34 voltage and draws all three live charts');
+    document.getElementById('settings-dialog').matches(':modal') && document.getElementById('settings-title').textContent==='入力のライブモニター' &&
+      document.querySelectorAll('#settings-panels > section:not([hidden])').length===1 &&
+      charts.length===3 && charts.every(chart=>chart.width>250) && document.getElementById('power-voltage').textContent==='2.410 V';
+  }`),'only the selected settings panel opens and all three live charts draw inside the modal');
+  macroBusy=true;
+  await wait('!document.getElementById("stop").hidden');
+  await evaluate(`document.querySelector('#settings-dialog #stop').click();`);
+  await wait('document.getElementById("stop").hidden');
+  check(!macroBusy && stopRequests===2 && await evaluate(`document.querySelector('#settings-header #message').textContent.includes('停止しました')`),
+    'sending can be stopped from within the settings modal and the result is visible there');
   await evaluate(`document.getElementById('operation-log').open=true;`);
   await wait('document.querySelector("#logs li")');
   const liveStart=statusRequests.length, readingsStart=readingRequests.length;
@@ -357,19 +377,18 @@ try{
   check(await evaluate('histories[2].some(point=>point.mv===2410) && document.getElementById("metric-1-1").textContent==="2,750"'),
     'GPIO34 history preserves real zero and unavailable readings independently of the steering-switch channels');
   powerMv=2410;
-  await evaluate(`document.getElementById('wifi-panel').scrollIntoView();`);
+  await evaluate(`document.getElementById('close-settings').click();`);
   await wait('!liveMonitorVisible && !polling');
-  const offscreenReadingsStart=readingRequests.length, offscreenStatusStart=statusHistoryRequests.length;
-  await evaluate(`globalThis.offscreenStart = histories[0].at(-1).at;`);
+  const closedReadings=readingRequests.length, closedHistory=statusHistoryRequests.length, closedStatus=statusRequests.length;
+  await new Promise(resolve=>setTimeout(resolve,1250));
+  check(readingRequests.length===closedReadings && statusHistoryRequests.length===closedHistory &&
+    statusRequests.length>closedStatus && statusRequests.slice(closedStatus).every(request=>!request) &&
+    await evaluate(`document.activeElement.dataset.setting==='live'`),
+    'closing live monitoring restores focus and stops dedicated reading, history and log requests');
   insertLivePulse=true;
-  await wait('histories[0].at(-1).at - offscreenStart >= 2700');
-  check(readingRequests.length===offscreenReadingsStart && statusHistoryRequests.length-offscreenStatusStart>=3 &&
-    await evaluate(`(() => {
-      const samples = histories[0].filter(point=>point.at>=offscreenStart);
-      return samples.some(point=>point.mv===1405) && samples.slice(1).every((point,i)=>point.at-samples[i].at<=100);
-    })()`), 'scrolling the monitor offscreen retains a continuous chart through ordinary status requests');
-  await evaluate('window.scrollTo(0,0)');
-  await wait('liveMonitorVisible');
+  await evaluate(`globalThis.closedAt=histories[0].at(-1).at; chooseSetting('live');`);
+  await wait('liveMonitorVisible && histories[0].some(point=>point.at>closedAt && point.mv===1405)');
+  check(statusHistoryRequests.length>closedHistory,'reopening the monitor requests the recent history since it closed');
   key1Saturated=true;
   await wait('document.getElementById("reading-detail-0").textContent.includes("ADC上限")');
   check(await evaluate('document.getElementById("metric-0-1").textContent==="3,150" && document.getElementById("metric-0-2").textContent==="測定不可" && document.getElementById("live-connection").hidden'),
@@ -390,7 +409,7 @@ try{
   check(await evaluate('!hasFreshReading()'), 'repeated HTTP responses cannot make a stopped ADC reading fresh');
   frozenSampleAt=undefined;
   await wait('hasFreshReading()');
-  await evaluate(`document.getElementById('operation-log').open=false;`);
+  await evaluate(`document.getElementById('operation-log').open=false; chooseSetting('ble');`);
   bleEncrypted=false;
   bleSecurityError=6;
   await wait('document.getElementById("ble-state").textContent==="暗号化待ち"');
@@ -436,12 +455,12 @@ try{
   await evaluate(`fill('#ble-fields','端末に表示されるBluetooth名','Steering Switch');document.getElementById('ble-enabled-input').click();
     document.getElementById('save-ble').click();`);
   await wait('!dirty && document.getElementById("ble-state").textContent==="操作可能"');
-  let shot=await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});await writeFile(join(output,'desktop.png'),Buffer.from(shot.data,'base64'));
+  await evaluate(`chooseSetting('live');`);
   check(await evaluate(`[0,1,2].every(i=>{
     const chart = document.getElementById('chart-'+i);
     const details = document.getElementById(i===2 ? 'power-settings' : 'input-settings-'+i);
     return chart.nextElementSibling===details && !details.open;
-  })`),'each live chart has its own collapsed settings immediately beneath it');
+  })`),'each live chart still has its own collapsed settings immediately beneath it');
   const originalKey2=cloneJSON(state.channels[1]), originalAcc=cloneJSON(state.acc);
   await evaluate(`document.getElementById('input-settings-0').open=true;fill('#input-fields-0','供給電圧 mV',3200);`);
   check(await evaluate('dirty && config.channels[0].supplyMv===3200 && !document.getElementById("input-settings-1").open'),
@@ -457,12 +476,15 @@ try{
   await wait('saved.acc.thresholdMv===2100 && !saving');
   check(state.acc.thresholdMv===2100 && state.acc.enabled===originalAcc.enabled && state.channels[1].supplyMv===originalKey2.supplyMv,
     'saving the GPIO34 threshold uses the existing power-off settings and preserves the lock option');
+  check(await evaluate(`document.getElementById('live-summary').textContent.includes('電源OFF 2100 mV · 未保存')`),
+    'the monitor summary updates after a save and flags the remaining input draft');
   await evaluate(`fill('#acc-fields','OFFしきい値 mV',99);document.getElementById('save-acc').click();`);
   await wait('document.querySelector("#acc-save .error")?.textContent.includes("範囲外")');
   check(state.acc.thresholdMv===2100 && await evaluate('config.acc.thresholdMv===99'),
     'an out-of-range power-off threshold leaves the saved value and pending input intact');
   await evaluate(`document.getElementById('cancel-acc').click();document.getElementById('cancel-input-1').click();`);
   await wait('!dirty');
+  await evaluate(`document.getElementById('close-settings').click();`);
   const referenceCenter=state.buttons[0].center, overlappingCenter=state.buttons[1].center;
   await evaluate(`document.querySelector('[data-tab="buttons"]').click();openButtonRow(config.buttons[0].id);
     fill('#button-fields','中心値',${overlappingCenter});document.getElementById('save-button').click();`);
@@ -564,16 +586,17 @@ try{
   await evaluate(`openButtonRow(newButtonId);document.getElementById('delete-button').click();`);
   await wait('!document.getElementById("button-dialog").open && !config.buttons.some(button=>button.id===newButtonId) && !dirty');
   check(state.buttons.length===9,'confirmed deletion immediately removes the saved button');
-  await evaluate(`document.querySelector('[data-tab="settings"]').click();
+  await evaluate(`chooseSetting('live');
     const unit=document.querySelector('#input-fields-0 select');
-    unit.value='adc';unit.dispatchEvent(new Event('change'));`);
+    unit.value='adc';unit.dispatchEvent(new Event('change'));
+    document.getElementById('close-settings').click();`);
   await wait('config.channels[0].mode==="adc"');
   await evaluate(`document.querySelector('[data-tab="buttons"]').click();openButtonRow(config.buttons[0].id);
     fill('#button-fields','中心値',700);document.getElementById('save-button').click();`);
   await wait('!document.getElementById("button-dialog").open');
   check(state.buttons[0].center===referenceCenter && await evaluate('config.buttons[0].center===700 && dirty'),
     'a button recalibrated in a new input unit stays staged for the input-settings save');
-  await evaluate(`document.querySelector('[data-tab="settings"]').click();document.getElementById('cancel-input-0').click();`);
+  await evaluate(`chooseSetting('live');document.getElementById('cancel-input-0').click();`);
   check(await evaluate(`!dirty && config.buttons[0].center===${referenceCenter}`),'discarding the input change restores the saved button calibration');
   const originalInputs=cloneJSON({channels:state.channels,buttons:state.buttons,outputEnabled:state.outputEnabled});
   await evaluate(`for (const i of [0,1]) {
@@ -592,7 +615,7 @@ try{
   key2Millivolts=3100;
   await wait('currentStatus.readings[1].mv===3100');
   const pausesBeforeIdleCapture=inputModeRequests.length;
-  check(await evaluate(`document.querySelector('[data-tab="settings"]').click();
+  check(await evaluate(`chooseSetting('live');
     for (const i of [0,1]) document.getElementById('input-settings-'+i).open=true;
     globalThis.idleFields=[...document.querySelectorAll('.monitor-input-fields .field-with-action')];
     lastReadingAt=performance.now()-1500;
@@ -611,7 +634,7 @@ try{
   await evaluate(`document.getElementById('save-input-1').click();`);await wait('!dirty');
   check(inputModeRequests.length===pausesBeforeIdleCapture && state.channels[0].idleCenter===3050 && state.channels[1].idleCenter===3100,
     'idle values can be saved without pausing Bluetooth');
-  await evaluate(`document.querySelector('[data-tab="macros"]').click();`);
+  await evaluate(`document.getElementById('close-settings').click();document.querySelector('[data-tab="macros"]').click();`);
   check(await evaluate(`document.querySelector('[data-tab="macros"]').textContent==='機能割当' &&
     [...document.querySelectorAll('#macro-list button')].every((row,i)=>row.textContent===[...config.functions,...config.macros][i].name && !row.children.length) &&
     !document.querySelector('#tab-macros .step')`), 'feature assignments list only function names');
@@ -641,9 +664,10 @@ try{
     document.getElementById('shortcut-test').click();`);
   await wait('document.getElementById("shortcut-feedback").textContent.includes("キー送信が無効")');
   check(testedMacros.length===0,'the keyboard test respects the saved key output setting');
-  await evaluate(`document.getElementById('shortcut-cancel').click();document.getElementById('discard-macro').click();document.querySelector('[data-tab="settings"]').click();
+  await evaluate(`document.getElementById('shortcut-cancel').click();document.getElementById('discard-macro').click();chooseSetting('general');
     document.getElementById('output-enabled-input').click();document.getElementById('save-general').click();`);
   await wait('saved.outputEnabled && !saving');
+  await evaluate(`document.getElementById('close-settings').click();`);
   await evaluate(`document.querySelector('[data-tab="macros"]').click();openFeature('eisu');
     document.querySelector('#macro-fields .open-shortcut').click();`);
   check(await evaluate(`const key=document.querySelector('#shortcut-keys [data-key="145"]');
@@ -844,12 +868,13 @@ try{
     await evaluate('document.querySelector("#button-list li:nth-child(2)").dataset.orderId==="power:off" && !document.getElementById("button-dialog").open'),
     'a mouse drag can reorder the fixed power buttons without opening the editor');
   assert.deepEqual(state.buttons,calibratedButtons);
-  await evaluate(`document.querySelector('[data-tab="settings"]').click();document.getElementById('reset-functions').click();`);
+  await evaluate(`chooseSetting('backup');document.getElementById('reset-functions').click();`);
   await wait('!saving && saved.functions[0].name==="音量＋（連続）"');
   assert.deepEqual(state.buttons,calibratedButtons);
   check(state.functions.length===5 && state.functions[0].steps[0].usage===233 && state.macros[0].name==='地図の変更' &&
     state.macros.at(-1).name==='地球儀テスト' && state.outputEnabled && state.ssid===configuredSsid,
     'the settings reset restores all preset steps and names while preserving custom functions and device settings');
+  await evaluate(`document.getElementById('close-settings').click();`);
   const powerOffMacro='macro:'+state.macros.at(-1).id;
   await evaluate(`document.querySelector('[data-tab="buttons"]').click();openButtonRow('power:off');
     selectPowerAction(${JSON.stringify(powerOffMacro)});document.getElementById('save-button').click();`);
@@ -867,8 +892,8 @@ try{
   await wait('!document.getElementById("macro-dialog").open && saved.macros.length===6');
   check(state.macros.length===6 && state.powerActions.off==='none' && state.powerActions.on==='next',
     'deleting an assigned function clears only its power assignment');
-  await evaluate(`document.querySelector('[data-tab="settings"]').click();`);
-  check(await evaluate(`!document.querySelector('#tab-settings').textContent.includes('パスコード')`),
+  await evaluate(`chooseSetting('backup');`);
+  check(await evaluate(`!document.getElementById('settings-dialog').textContent.includes('パスコード')`),
     'device settings omit retired passcode controls');
   check(await evaluate(`api('backup').then(data=>!('passcode' in data)&&!('wifiPassword' in data)&&!('adminPassword' in data))`),'backup contains no secret fields');
   const imported=fixture();imported.name='復元テスト';imported.ssid='other-network';imported.outputEnabled=true;
@@ -880,9 +905,10 @@ try{
   await call('DOM.setFileInputFiles',{nodeId:input.nodeId,files:[importFile]});
   await wait('config.name==="復元テスト"');
   check(await evaluate(`dirty && config.version===saved.version && config.outputEnabled===false && config.ssid===saved.ssid &&
-    config.buttons.find(button=>button.id==='mode').shortAction==='none' && config.powerActions.off==='power_lock'`),
+    config.buttons.find(button=>button.id==='mode').shortAction==='none' && config.powerActions.off==='power_lock' &&
+    document.getElementById('backup-summary').textContent.includes('適用待ち')`),
     'restore migrates a legacy backup, clears retired defaults, disables output and preserves network');
-  await evaluate(`document.querySelector('[data-tab="macros"]').click();openFeature('maps');
+  await evaluate(`document.getElementById('close-settings').click();document.querySelector('[data-tab="macros"]').click();openFeature('maps');
     fill('#macro-fields','機能名','復元後の機能');document.getElementById('save-macro').click();
     document.querySelector('[data-tab="settings"]').click();`);
   check(state.macros[0].name!=='復元後の機能' && await evaluate('config.macros[0].name==="復元後の機能" && previewingConfig && !document.getElementById("macro-dialog").open'),
@@ -893,12 +919,12 @@ try{
   check(state.buttons.find(button=>button.id==='mode').name!=='復元後のボタン' &&
     await evaluate(`document.querySelector('#button-list [data-button-id="mode"]').textContent==='復元後のボタン' && previewingConfig`),
     'saving a button during restore updates the list and the import draft only');
-  await evaluate(`document.querySelector('[data-tab="settings"]').click();`);
+  await evaluate(`chooseSetting('backup');`);
   const invalid=cloneJSON(imported);invalid.channels=[null,null];await writeFile(importFile,JSON.stringify(invalid));
   await call('DOM.setFileInputFiles',{nodeId:input.nodeId,files:[importFile]});
   await wait('document.getElementById("message").textContent.includes("不正")');
   check(await evaluate('config.name==="復元テスト" && config.channels[0]!==null'),'malformed import leaves the current draft intact');
-  await evaluate(`document.getElementById('cancel-preview').click();document.querySelector('[data-tab="buttons"]').click();
+  await evaluate(`document.getElementById('cancel-preview').click();document.getElementById('close-settings').click();document.querySelector('[data-tab="buttons"]').click();
     document.getElementById('message').hidden=true;`);
   await call('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true});
   await new Promise(r=>setTimeout(r,300));
@@ -928,14 +954,16 @@ try{
   }`),'button details fit the mobile screen and keep saving accessible');
   shot=await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});await writeFile(join(output,'button-editor.png'),Buffer.from(shot.data,'base64'));
   await evaluate(`document.getElementById('discard-button').click();`);
-  await evaluate(`document.querySelector('[data-tab="settings"]').click();
-    const power=document.getElementById('power-settings');power.open=true;
-    power.closest('section').scrollIntoView({block:'start'});`);
+  await evaluate(`chooseSetting('live');document.getElementById('power-settings').open=true;
+    document.getElementById('save-acc').scrollIntoView({block:'end'});`);
   check(await evaluate(`{
     const fields=document.getElementById('acc-fields');
     const save=document.getElementById('save-acc').getBoundingClientRect();
-    document.documentElement.scrollWidth<=innerWidth && fields.scrollWidth<=fields.clientWidth && save.bottom<=innerHeight;
-  }`),'the GPIO34 settings and save control fit a mobile screen below its chart');
+    const scroller=document.getElementById('settings-panels');
+    const close=document.getElementById('close-settings').getBoundingClientRect();
+    document.documentElement.scrollWidth<=innerWidth && fields.scrollWidth<=fields.clientWidth &&
+      scroller.scrollTop>0 && save.top>=scroller.getBoundingClientRect().top && save.bottom<=innerHeight && close.top>=0;
+  }`),'the settings modal scrolls to GPIO34 controls on mobile and keeps the close button visible');
   shot=await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});await writeFile(join(output,'power-settings.png'),Buffer.from(shot.data,'base64'));
   fixtureCsrf='next-boot-csrf';
   await call('Network.clearBrowserCookies');await call('Page.reload');
@@ -947,11 +975,20 @@ try{
       document.querySelector('#button-list li:first-child').dataset.orderId==='phone_on'`),
     'a reload restores both saved arrangements and omits deleted functions');
   check(await evaluate(`fetch('/api/stop',{method:'POST'}).then(r=>r.status===403)`),'local access still rejects writes without CSRF');
-  await evaluate(`document.querySelector('[data-tab="settings"]').click();globalThis.editingInput=document.querySelector('#general-fields input[type=text]');editingInput.focus();editingInput.value='端末で入力中';editingInput.dispatchEvent(new Event('input',{bubbles:true}));`);
+  await evaluate(`chooseSetting('general');globalThis.editingInput=document.querySelector('#general-fields input[type=text]');editingInput.focus();editingInput.value='端末で入力中';editingInput.dispatchEvent(new Event('input',{bubbles:true}));`);
   await new Promise(r=>setTimeout(r,650));
   check(await evaluate('document.activeElement===editingInput && editingInput.value==="端末で入力中"'),'telemetry polling preserves text field focus and draft input');
+  await call('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+  await call('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+  check(await evaluate(`!document.getElementById('settings-dialog').open && document.activeElement.dataset.setting==='general' &&
+    document.getElementById('general-summary').textContent===saved.name+' · キー送信 ON · 未保存'`),
+    'Escape returns to the settings list and marks the draft without showing it as saved');
+  await evaluate(`chooseSetting('general');`);
+  check(await evaluate(`editingInput.value==='端末で入力中'`),'reopening a settings item preserves its input');
   await evaluate(`document.getElementById('save-general').click()`);await wait('!dirty');
-  check(state.name==='端末で入力中','local network can save configuration without Web login');
+  check(state.name==='端末で入力中' && await evaluate(`document.getElementById('general-summary').textContent==='端末で入力中 · キー送信 ON'`),
+    'local network can save configuration without Web login and the summary updates immediately');
+  await evaluate(`chooseSetting('wifi');`);
   check(wifiScanRequests.length===0 && await evaluate(`document.getElementById('wifi-ssid').matches('input') &&
     document.getElementById('choose-wifi-ssid').textContent==='SSIDを選ぶ' &&
     !document.querySelector('#wifi-form button[id="wifi-scan"]')`), 'the Wi-Fi form has manual entry and a chooser without a separate scan button');
@@ -968,7 +1005,7 @@ try{
     document.querySelectorAll('#wifi-networks button')[1].textContent.includes('車内 <Wi-Fi> & "SSID"')`),
     'scan recovery keeps the same search and preserves draft input until an SSID is selected');
   await evaluate(`document.querySelectorAll('#wifi-networks button')[1].click();`);
-  await wait('!document.getElementById("wifi-picker-dialog").open && document.activeElement.id==="choose-wifi-ssid"');
+  await wait('!document.getElementById("wifi-picker-dialog").open && document.getElementById("settings-dialog").open && document.activeElement.id==="choose-wifi-ssid"');
   check(await evaluate(`document.getElementById('wifi-ssid').value==='車内 <Wi-Fi> & "SSID"' &&
     !document.getElementById('wifi-password').value && document.getElementById('wifi-open-network').checked`),
     'choosing an open network closes the dialog and fills the exact SSID');
@@ -988,11 +1025,11 @@ try{
   await evaluate(`document.getElementById('show-wifi-password').click();`);
   check(await evaluate('document.getElementById("wifi-password").type==="text"'),'the entered Wi-Fi password can be revealed');
   const beforeIndependentSave=savedWifiRequests.length;
-  await evaluate(`fill('#general-fields','設定名','接続設定中');document.getElementById('save-general').click()`);
+  await evaluate(`chooseSetting('general');fill('#general-fields','設定名','接続設定中');document.getElementById('save-general').click()`);
   await wait('!dirty');
   check(state.name==='接続設定中' && savedWifiRequests.length===beforeIndependentSave && await evaluate('wifiDirty'),
     'saving device settings does not submit the Wi-Fi draft');
-  await evaluate(`document.getElementById('wifi-form').requestSubmit()`);await wait('!hasChanges() && currentStatus.wifiSavedSsid==="TestHome24"');
+  await evaluate(`chooseSetting('wifi');document.getElementById('wifi-form').requestSubmit()`);await wait('!hasChanges() && currentStatus.wifiSavedSsid==="TestHome24"');
   check(state.ssid==='TestHome24'&&savedWifiRequests.length===beforeIndependentSave+1,'the Wi-Fi form saves and starts the connection');
   check(await evaluate('document.getElementById("wifi-password").value==="test-pass-123"'),'the Wi-Fi password remains populated after saving');
   check(await evaluate('document.getElementById("wifi-saved-state").textContent.includes("TestHome24") && document.getElementById("wifi-connection-state").textContent.includes("接続中")'),'Wi-Fi saved state is distinct from connection progress');
@@ -1027,7 +1064,7 @@ try{
   shot=await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});await writeFile(join(output,'wifi-connected.png'),Buffer.from(shot.data,'base64'));
   await call('Page.reload');await wait('!document.getElementById("workspace").hidden && currentStatus?.wifiSavedSsid==="TestHome24" && document.getElementById("wifi-password").value===""');
   check(await evaluate('document.getElementById("wifi-password").placeholder.includes("登録済み")'),'reload shows the Wi-Fi credential as registered without reading it back');
-  await evaluate(`document.querySelector('[data-tab="settings"]').click();document.getElementById('wifi-ssid').value='DifferentNetwork';document.getElementById('wifi-ssid').dispatchEvent(new Event('input',{bubbles:true}));document.getElementById('wifi-form').requestSubmit();`);
+  await evaluate(`chooseSetting('wifi');document.getElementById('wifi-ssid').value='DifferentNetwork';document.getElementById('wifi-ssid').dispatchEvent(new Event('input',{bubbles:true}));document.getElementById('wifi-form').requestSubmit();`);
   await wait('document.getElementById("wifi-feedback").textContent.includes("新しいWi-Fi")');
   check(await evaluate('document.getElementById("wifi-ssid").value==="DifferentNetwork" && wifiDirty'),'failed Wi-Fi save retains the draft and displays a persistent error');
   await evaluate(`document.getElementById('wifi-ssid').value='TestHome24';document.getElementById('wifi-ssid').dispatchEvent(new Event('input',{bubbles:true}));document.getElementById('wifi-form').requestSubmit();`);await wait('!wifiDirty');
@@ -1048,6 +1085,7 @@ try{
   wifiState='connected';wifiConnectedSsid='CarHotspot';
   await wait('document.getElementById("wifi-connection-state").textContent==="接続成功：CarHotspot"');
   check(await evaluate(`document.getElementById('wifi-lan-detail').textContent.includes('CarHotspot') &&
+    document.getElementById('wifi-summary').textContent==='CarHotspot ほか1件 · 接続済み' &&
     !JSON.stringify(currentStatus.wifiProfiles).includes('updated-pass-123')`),
     'fallback shows the actual connected SSID without exposing credentials');
   await evaluate(`document.querySelector('[aria-label="CarHotspotを編集"]').click();`);
@@ -1082,7 +1120,7 @@ try{
     'one touchscreen test click closes a focused field and waits for its in-flight pause and resume');
   delayInputMode=false;delayInputResume=false;
   await evaluate(`document.getElementById('discard-button').click();`);
-  await evaluate(`document.querySelector('[data-tab="settings"]').click();document.getElementById('wifi-password').focus()`);
+  await evaluate(`chooseSetting('wifi');document.getElementById('wifi-password').focus()`);
   await wait('currentStatus.inputModePaused && !inputModeRequest');
   check(await evaluate(`document.activeElement.id==='wifi-password' && currentStatus.bleReady &&
     currentStatus.bleConnected && !currentStatus.bleSuspended && document.getElementById('input-mode-help').textContent.includes('キー送信')`),
@@ -1124,14 +1162,14 @@ try{
   await wait('!inputModeRequested && !inputModeRequest');
   check(!inputModePaused && inputModeRequests.at(-1).enabled===false,'leaving the page releases the pause');
   await evaluate(`document.activeElement.blur();window.dispatchEvent(new PageTransitionEvent('pageshow'));`);
-  await evaluate(`document.getElementById('ble-name-input').focus()`);
+  await evaluate(`document.getElementById('cancel-wifi').click();chooseSetting('ble');document.getElementById('ble-name-input').focus()`);
   await wait('currentStatus.inputModePaused && !document.getElementById("field-keyboard").hidden');
   await evaluate(`renderAll()`);
   await wait('!currentStatus.inputModePaused && !inputModeRequest');
   check(await evaluate('document.getElementById("field-keyboard").hidden && currentStatus.bleReady'),
     'replacing an edited field returns the fallback keyboard and resumes output without reconnecting');
   shot=await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});await writeFile(join(output,'setup-direct.png'),Buffer.from(shot.data,'base64'));
-  await evaluate(`document.getElementById('cancel-wifi').click()`);
+  await evaluate(`chooseSetting('firmware');`);
   check(await evaluate(`document.getElementById('firmware-version').textContent==='1.0.1' &&
     document.getElementById('firmware-repository').textContent==='suzuking001/steering_sw' &&
     document.getElementById('firmware-check').disabled && !document.querySelector('#firmware-panel input')`),
@@ -1150,10 +1188,10 @@ try{
   await wait('currentStatus.firmware.stage==="checking"');
   Object.assign(firmware,{stage:'available',message:'',availableVersion:'1.0.2',size:1500000});
   await wait('!document.getElementById("firmware-install").hidden');
-  await evaluate(`fill('#general-fields','設定名','未保存の設定名');document.getElementById('firmware-install').click()`);
+  await evaluate(`chooseSetting('general');fill('#general-fields','設定名','未保存の設定名');chooseSetting('firmware');document.getElementById('firmware-install').click()`);
   check(firmwareRequests.length===2 && await evaluate('document.getElementById("firmware-request-feedback").textContent.includes("未保存")'),
     'unsaved edits are protected from an update restart');
-  await evaluate(`document.getElementById('cancel-general').click();document.getElementById('firmware-install').click()`);
+  await evaluate(`chooseSetting('general');document.getElementById('cancel-general').click();chooseSetting('firmware');document.getElementById('firmware-install').click()`);
   await wait('currentStatus.firmware.stage==="downloading"');
   firmware.received=750000;
   await wait('document.getElementById("firmware-progress").value===50');
@@ -1163,7 +1201,7 @@ try{
   await wait('document.getElementById("firmware-status").textContent.includes("起動を確認")');
   firmware.bootChecking=false;
   await wait('document.getElementById("firmware-status").textContent.includes("更新が完了")');
-  check(await evaluate('document.getElementById("firmware-version").textContent==="1.0.2"'),
+  check(await evaluate('document.getElementById("firmware-version").textContent==="1.0.2" && document.getElementById("firmware-summary").textContent==="1.0.2"'),
     'success is shown after the new version reports a healthy boot');
   check(errors.length===0,'no uncaught browser or fixture errors');
   console.log(`${checks} browser checks passed; screenshots: .pio/ui-tests/`);
