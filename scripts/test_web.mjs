@@ -9,7 +9,11 @@ import {once} from 'node:events';
 import assert from 'node:assert/strict';
 import {gunzipSync} from 'node:zlib';
 const root=resolve(import.meta.dirname,'..'), binary=join(root,'.pio/native-tests/test_main');
-const fixture=()=>JSON.parse(execFileSync(binary,['--fixture'],{encoding:'utf8'}));
+const factoryConfig=()=>JSON.parse(execFileSync(binary,['--fixture'],{encoding:'utf8'}));
+const fixture=()=>({...factoryConfig(),macros:[
+  ['maps','地図',30,7],['youtube','動画',31,7],['siri','Siri',32,7],
+  ['siri_key','地球儀＋S',22,0,true],['globe','地球儀',0,0,true],['eisu','英数',145,0],
+].map(([id,name,key,modifiers,globe])=>({id,name,steps:[{type:'chord',key,modifiers,...(globe&&{globe})}]}))});
 const embeddedAssets = new Map();
 if (process.argv.includes('--embedded')) {
   const header = await readFile(join(root,'.pio/build/esp32dev/generated/web_assets.h'),'utf8');
@@ -21,17 +25,22 @@ if (process.argv.includes('--embedded')) {
 let fixtureCsrf='fixture-csrf',inputModePaused=false,delayInputMode=false,delayInputResume=false;
 let pausedTestRequests=0;
 const inputModeRequests=[];
-let wifiState='unconfigured',wifiError='',wifiPasswordSet=false,wifiAttempts=0,rejectNextWifiSave=false;
+let wifiState='unconfigured',wifiError='',wifiAttempts=0,rejectNextWifiSave=false;
+let wifiProfiles=[],wifiConnectedSsid='';
+let wifiScanReadyAt=0,wifiScanDropAck=false,wifiScanStallResult=false,lastWifiScanId='',wifiScanRuns=0;
+const wifiScanRequests=[];
+const wifiScanNetworks=[{ssid:'TestHome24',rssi:-42,open:false},{ssid:'車内 <Wi-Fi> & "SSID"',rssi:-69,open:true}];
 let rejectNextOrderSave=false;
 let failStatus=false,statusDelayMs=0,wifiDisconnectCount=0,wifiLastDisconnectReason=0;
 const savedWifiRequests=[];
-let state=fixture(),learning=null,learningAt=0,testedActions=[];
+let state=factoryConfig(),learning=null,learningAt=0,testedActions=[];
 const testedMacros=[];
 let macroBusy=false, stopRequests=0;
 let bleAttached=true, bleEncrypted=true, bleReconnectRequests=0;
 let bleKeyboard=true, bleMedia=true, bleProtocol='report', bleMapRead=false, bleDisconnectReason=0;
 let bleSecurityError=0, bleRetryExhausted=false;
 let key2Millivolts=2750;
+let powerMv=2410;
 let key1Saturated=false, key1ReadFailed=false, insertLivePulse=false, failLiveReadings=false, frozenSampleAt;
 const deviceBootAt=performance.now();
 const firmware={repository:'suzuking001/steering_sw',version:'1.0.1',availableVersion:'',stage:'idle',tokenSet:false,received:0,size:0,message:'',bootChecking:false};
@@ -55,11 +64,11 @@ function readingFrame(after=null){
     const since=Math.max(Number(after),sampleAtMs-2400);
     for(let at=Math.floor(since/25)*25+25;at<=sampleAtMs;at+=25) {
       const mv=insertLivePulse && at+25<=sampleAtMs ? 1405 : readings[0].mv;
-      history.push([at,mv,key2Millivolts]);
+      history.push([at,mv,key2Millivolts,powerMv]);
       if(mv===1405) insertLivePulse=false;
     }
   }
-  return {uptimeMs,sampleAtMs,samples:1+sampleAtMs/5,inputModePaused,readings,history};
+  return {uptimeMs,sampleAtMs,samples:1+sampleAtMs/5,inputModePaused,readings,powerMv,history};
 }
 const csp="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'";
 const server=http.createServer(async(req,res)=>{
@@ -99,12 +108,12 @@ const server=http.createServer(async(req,res)=>{
         protocolMode:bleProtocol,reportMapRead:bleMapRead,disconnectReason:bleDisconnectReason,securityError:bleSecurityError,bonds:1,
         advertisingIntervalMs:!paused&&!connected?20:undefined,automaticReconnects:1,serviceRefreshes:1,serviceRefreshConfirmations:0,
         automaticRetryUsed:true,automaticRetryExhausted:bleRetryExhausted};
-      reply(200,{...readingFrame(after),outputEnabled:state.outputEnabled,bleConnected:connected,bleReady:ble.keyboardReady||ble.mediaReady,bleSuspended:paused,ble,busy:macroBusy,passcodeSet:true,accMv:2000,
+      reply(200,{...readingFrame(after),outputEnabled:state.outputEnabled,bleConnected:connected,bleReady:ble.keyboardReady||ble.mediaReady,bleSuspended:paused,ble,busy:macroBusy,accMv:2000,
         firmware,learning:{active:!!learning&&!done,done:!!done,channel:learning?.channel||0,count:400,error:'',remainingMs:done?0:200,center:3895,minimum:3890,maximum:3900,tolerance:15},
-        wifiConfigured:!!state.ssid,wifiSavedSsid:state.ssid,wifiPasswordSet,wifiState,wifiError,wifiAttempts,wifiDisconnectCount,wifiLastDisconnectReason,wifiConnectedSsid:wifiState==='connected'?state.ssid:'',wifiConnected:wifiState==='connected',ip:wifiState==='connected'?'192.168.0.45':'0.0.0.0',wifiLanUrl:wifiState==='connected'?'http://192.168.0.45/':'',mdnsReady:wifiState==='connected',rssi:-45,apActive:true,apName:'SteeringSW-test',apIp:'192.168.4.1',freeHeap:140000,logs:includeLogs?[{at:100,message:'Webテスト：実機のBLE・NVSは未検証'}]:undefined});return;
+        wifiProfiles,wifiConfigured:!!state.ssid,wifiSavedSsid:state.ssid,wifiPasswordSet:wifiProfiles[0]?.passwordSet??false,wifiState,wifiError,wifiAttempts,wifiDisconnectCount,wifiLastDisconnectReason,wifiConnectedSsid:wifiState==='connected'?wifiConnectedSsid||state.ssid:'',wifiConnected:wifiState==='connected',ip:wifiState==='connected'?'192.168.0.45':'0.0.0.0',wifiLanUrl:wifiState==='connected'?'http://192.168.0.45/':'',mdnsReady:wifiState==='connected',rssi:-45,apActive:true,apName:'SteeringSW-test',apIp:'192.168.4.1',freeHeap:140000,logs:includeLogs?[{at:100,message:'Webテスト：実機のBLE・NVSは未検証'}]:undefined});return;
     }
     if(path==='config'&&req.method==='GET'||path==='backup'){reply(200,state);return;}
-    if(path==='defaults'){const data=fixture();data.ssid=state.ssid;reply(200,data);return;}
+    if(path==='defaults'){const data=factoryConfig();data.ssid=state.ssid;reply(200,data);return;}
     if(path==='functions/defaults'&&req.method==='POST'){
       state=JSON.parse(execFileSync(binary,['--reset-functions'],{input:JSON.stringify(state),encoding:'utf8'}));
       reply(200,state);return;
@@ -112,7 +121,7 @@ const server=http.createServer(async(req,res)=>{
     if(['config','validate','restore'].includes(path)){
       try{
         const patch=req.method==='PATCH';
-        if(patch && body.functionOrder && rejectNextOrderSave) {
+        if(patch && (body.functionOrder || body.buttonOrder) && rejectNextOrderSave) {
           rejectNextOrderSave=false;reply(507,{error:'並び順を保存できませんでした'});return;
         }
         const parsed=JSON.parse(execFileSync(binary,[patch?'--patch':'--validate'],{
@@ -124,7 +133,6 @@ const server=http.createServer(async(req,res)=>{
     if(path==='learn/start'){learning={channel:body.channel};learningAt=Date.now();reply(200,{message:'学習開始'});return;}
     if(path==='learn/stop'){learning=null;reply(200,{message:'学習中止'});return;}
     if(path==='test'){
-      if(body.action==='passcode'){reply(409,{error:'テストできない操作です'});return;}
       if(inputModePaused){pausedTestRequests++;reply(409,{error:'キー送信が一時停止中です'});return;}
       if(Object.hasOwn(body,'steps')){
         try {
@@ -159,11 +167,34 @@ const server=http.createServer(async(req,res)=>{
     }
     if(path==='wifi'){
       if(rejectNextWifiSave){rejectNextWifiSave=false;reply(507,{error:'保存できませんでした'});return;}
-      if(body.ssid&&body.ssid!==state.ssid&&!Object.hasOwn(body,'password')){reply(400,{error:'新しいWi-Fiのパスワードを入力してください'});return;}
-      savedWifiRequests.push(body);state.ssid=body.ssid;if(Object.hasOwn(body,'password'))wifiPasswordSet=!!body.password;wifiState=state.ssid?'connecting':'unconfigured';wifiAttempts=1;reply(200,{message:'Wi-Fi設定保存'});return;
+      const profile=wifiProfiles.find(({ssid})=>ssid===body.ssid);
+      if(req.method==='DELETE') wifiProfiles=wifiProfiles.filter(({ssid})=>ssid!==body.ssid);
+      else if(!body.ssid) wifiProfiles=[];
+      else if(Object.hasOwn(body,'password')){
+        if(profile) profile.passwordSet=!!body.password;
+        else wifiProfiles.push({ssid:body.ssid,passwordSet:!!body.password});
+      }else if(!profile){reply(400,{error:'新しいWi-Fiのパスワードを入力してください'});return;}
+      if(req.method==='PUT') savedWifiRequests.push(body);
+      state.ssid=wifiProfiles[0]?.ssid??'';
+      wifiState=state.ssid?'connecting':'unconfigured';wifiAttempts=1;
+      reply(200,{message:'Wi-Fi設定保存',wifiProfiles});return;
     }
     if(path==='wifi/reconnect'){wifiState='connecting';wifiAttempts++;reply(200,{message:'再接続を開始しました'});return;}
-    if(path==='reset'){state=fixture();reply(200,{message:'初期化しました'});return;}
+    if(path==='wifi/scan'){
+      if(req.method==='POST'){
+        const id=requestURL.searchParams.get('id');
+        wifiScanRequests.push(id);
+        if(Date.now()>=wifiScanReadyAt && id!==lastWifiScanId){
+          wifiScanReadyAt=Date.now()+300;lastWifiScanId=id;wifiScanRuns++;
+        }
+        if(wifiScanDropAck){wifiScanDropAck=false;wifiScanReadyAt=0;res.destroy();return;}
+        reply(202,{message:'周囲のWi-Fiを検索しています'});return;
+      }
+      if(wifiScanStallResult){wifiScanStallResult=false;return;}
+      const scanning=Date.now()<wifiScanReadyAt;
+      reply(200,scanning?{state:'scanning'}:{state:'ready',networks:wifiScanNetworks});return;
+    }
+    if(path==='reset'){state=factoryConfig();wifiProfiles=[];wifiState='unconfigured';reply(200,{message:'初期化しました'});return;}
     if(path==='stop'){stopRequests++;macroBusy=false;reply(200,{message:'送信を停止しました'});return;}
     if(['reboot','ble/forget'].includes(path)){reply(200,{message:'完了'});return;}
     reply(404,{error:'unknown endpoint'});
@@ -185,13 +216,23 @@ try{
   ws.addEventListener('message',event=>{const msg=JSON.parse(event.data);if(msg.id){const p=pending.get(msg.id);pending.delete(msg.id);if(msg.error)p.reject(new Error(JSON.stringify(msg.error)));else p.resolve(msg.result);}else if(msg.method==='Runtime.exceptionThrown')errors.push(msg.params.exceptionDetails.exception?.description||msg.params.exceptionDetails.text);else if(msg.method==='Page.javascriptDialogOpening')call('Page.handleJavaScriptDialog',{accept:true});});
   function call(method,params={}){return new Promise((resolve,reject)=>{const id=++sequence;pending.set(id,{resolve,reject});ws.send(JSON.stringify({id,method,params}));});}
   async function evaluate(expression){const out=await call('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});if(out.exceptionDetails)throw new Error(out.exceptionDetails.exception?.description||out.exceptionDetails.text);return out.result?.value;}
-  async function wait(expression){for(let i=0;i<150;i++){if(await evaluate(expression))return;await new Promise(r=>setTimeout(r,100));}throw new Error('Timed out: '+expression);}
-  async function dragFunction(from,to) {
-    const [start,end]=await evaluate(`[${JSON.stringify(from)},${JSON.stringify(to)}].map(action=>{
-      const row=document.querySelector('#macro-list [data-action="'+action+'"]');
+  async function wait(expression){
+    for(let i=0;i<150;i++){
+      try{if(await evaluate(expression))return;}
+      catch(error){if(!error.message.includes('Inspected target navigated or closed'))throw error;}
+      await new Promise(resolve=>setTimeout(resolve,100));
+    }
+    throw new Error('Timed out: '+expression);
+  }
+  function assignmentPosition(list, ids) {
+    return evaluate(`${JSON.stringify(ids)}.map(id=>{
+      const row=document.getElementById(${JSON.stringify(list)}).querySelector('[data-order-id="'+id+'"]');
       const {left,top,width,height}=row.getBoundingClientRect();
       return {x:left+width/2,y:top+height/2};
     })`);
+  }
+  async function dragAssignment(list,from,to) {
+    const [start,end]=await assignmentPosition(list,[from,to]);
     await call('Input.setInterceptDrags',{enabled:true});
     let dropData;
     const intercept=event=>{
@@ -204,7 +245,7 @@ try{
       await call('Input.dispatchMouseEvent',{type:'mousePressed',...start,button:'left',buttons:1,clickCount:1});
       await call('Input.dispatchMouseEvent',{type:'mouseMoved',x:start.x+12,y:start.y,button:'left',buttons:1});
       for (let i=0;i<30&&!dropData;i++) await new Promise(resolve=>setTimeout(resolve,25));
-      assert.ok(dropData,'Chromium did not start a drag on the function');
+      assert.ok(dropData,'Chromium did not start a drag on the assignment');
       for (const type of ['dragEnter','dragOver','drop'])
         await call('Input.dispatchDragEvent',{type,...end,data:dropData});
       await call('Input.dispatchMouseEvent',{type:'mouseReleased',...end,button:'left',buttons:0});
@@ -213,8 +254,19 @@ try{
       await call('Input.setInterceptDrags',{enabled:false});
     }
   }
+  async function touchAssignment(list,from,to) {
+    const [start,end]=await assignmentPosition(list,to ? [from,to] : [from]);
+    await call('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[start]});
+    if (to) {
+      await wait(`!!document.querySelector('#${list} .dragging')`);
+      await call('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[end]});
+      await wait(`document.querySelector('#${list} .drop-target')?.dataset.orderId===${JSON.stringify(to)}`);
+    }
+    await call('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+  }
   await call('Page.enable');await call('Runtime.enable');
-  await call('Page.addScriptToEvaluateOnNewDocument',{source:`globalThis.fill=(root,label,value)=>{
+  await call('Page.addScriptToEvaluateOnNewDocument',{source:`globalThis.openButtonRow=id=>document.querySelector('#button-list [data-button-id="'+id+'"]').click();
+  globalThis.fill=(root,label,value)=>{
     const node=[...document.querySelector(root).querySelectorAll('label')]
       .find(x=>x.firstChild?.textContent===label)?.querySelector('input');
     if(!node)throw new Error('Field not found: '+label);
@@ -223,9 +275,42 @@ try{
   await call('Emulation.setDeviceMetricsOverride',{width:1280,height:1000,deviceScaleFactor:1,mobile:false});
   await call('Page.navigate',{url});await wait('!document.getElementById("workspace").hidden && currentStatus !== undefined');
   check(await evaluate('!document.getElementById("login-form") && !document.getElementById("admin-form") && !document.getElementById("logout")'),'local network opens settings without Web login or password controls');
-  check(await evaluate('document.querySelectorAll(".button-card").length === 9 && document.querySelectorAll("#macro-list button").length === 16'),'nine buttons and sixteen editable presets render');
+  check(await evaluate(`{
+    const rows = [...document.querySelectorAll('#button-list button')];
+    const names = [...config.buttons.map(button=>button.name),'電源ON','電源OFF'];
+    rows.length===11 && rows.every((row,i)=>row.textContent===names[i] && !row.children.length && row.getAttribute('aria-haspopup')==='dialog') &&
+    !document.querySelector('#tab-buttons select, #tab-buttons input') && !document.getElementById('button-dialog').open;
+  }`),'button assignment displays only names and keeps the detail editor closed');
+  check(await evaluate(`openButtonRow('mode');document.getElementById('button-dialog').open &&
+    [...document.querySelectorAll('#macro-list li')].map(row=>row.dataset.orderId).join(',')==='volume_up,volume_down,play_pause,next,previous' &&
+    [...document.querySelector('#button-fields select').options].map(option=>option.value).join(',')==='none,volume_up,volume_down,play_pause,next,previous'`),
+    'a new device displays only the five media presets in the list and button choices');
+  await evaluate(`document.getElementById('discard-button').click();`);
+  const physicalButtonsAtStart=cloneJSON(state.buttons);
+  await evaluate(`globalThis.selectPowerAction=value=>{
+    const select=document.querySelector('#button-fields select');
+    select.value=value;select.dispatchEvent(new Event('change'));
+  };
+  openButtonRow('power:on');`);
+  check(await evaluate(`document.getElementById('button-title').textContent==='電源ON' &&
+    document.querySelector('#button-fields select').value==='none' &&
+    !document.querySelector('#button-fields input, #learn-button') && document.getElementById('delete-button').hidden`),
+    'the built-in power-on row opens only its action selector');
+  await evaluate(`document.getElementById('delete-button').click();selectPowerAction('next');document.getElementById('save-button').click();`);
+  await wait('!document.getElementById("button-dialog").open && saved.powerActions.on==="next"');
+  await evaluate(`openButtonRow('power:off');`);
+  check(await evaluate(`document.getElementById('button-title').textContent==='電源OFF' &&
+    document.querySelector('#button-fields select').value==='none' && document.getElementById('delete-button').hidden`),
+    'the built-in power-off row is protected and starts unassigned');
+  await evaluate(`selectPowerAction('power_lock');document.getElementById('save-button').click();`);
+  await wait('!document.getElementById("button-dialog").open && saved.powerActions.off==="power_lock"');
+  check(state.powerActions.on==='next' && state.powerActions.off==='power_lock' &&
+    await evaluate(`document.activeElement.dataset.buttonId==='power:off' && !hasChanges()`),
+    'saving either power action keeps the other assignment and restores focus to its row');
+  assert.deepEqual(state.buttons, physicalButtonsAtStart);
   check(await evaluate('activeTab==="buttons" && document.querySelectorAll("nav [data-tab]").length===3'),'opens directly to button assignments with three tabs');
   check(await evaluate('!document.querySelector("footer, #save, #discard")'),'there is no fixed global save bar');
+  await evaluate(`api('config','PATCH',{macros:${JSON.stringify(fixture().macros)}}).then(openWorkspace)`);
   const idleStart=statusRequests.length;
   await new Promise(resolve=>setTimeout(resolve,1300));
   const idleRequests=statusRequests.slice(idleStart);
@@ -245,7 +330,10 @@ try{
   check(stopStartsHidden && stopRequests===1 && !macroBusy,'the stop button appears only during a send and cancels it');
   await evaluate(`document.querySelector('[data-tab="settings"]').click()`);
   await wait('document.getElementById("metric-0-0").textContent==="3,890" && liveMonitorVisible && document.getElementById("chart-0").width>300');
-  check(await evaluate('document.getElementById("metric-0-0").textContent==="3,890" && [...document.querySelectorAll("#live-cards canvas")].every(chart=>chart.width>300)'),'two live charts are drawn in settings');
+  check(await evaluate(`{
+    const charts = [...document.querySelectorAll('#live-cards canvas')];
+    charts.length===3 && charts.every(chart=>chart.width>300) && document.getElementById('power-voltage').textContent==='2.410 V';
+  }`),'settings displays the latest GPIO34 voltage and draws all three live charts');
   await evaluate(`document.getElementById('operation-log').open=true;`);
   await wait('document.querySelector("#logs li")');
   const liveStart=statusRequests.length, readingsStart=readingRequests.length;
@@ -262,6 +350,13 @@ try{
   await wait('histories[0].some(point=>point.mv===1405)');
   check(await evaluate('document.getElementById("metric-0-1").textContent==="3,050"'),
     'the chart shows a short press between requests while the numeric reading shows the latest voltage');
+  powerMv=0;
+  await wait('document.getElementById("power-voltage").textContent==="0.000 V" && histories[2].at(-1)?.mv===0');
+  powerMv=null;
+  await wait('document.getElementById("power-voltage").textContent==="測定不可" && histories[2].at(-1)?.mv===null');
+  check(await evaluate('histories[2].some(point=>point.mv===2410) && document.getElementById("metric-1-1").textContent==="2,750"'),
+    'GPIO34 history preserves real zero and unavailable readings independently of the steering-switch channels');
+  powerMv=2410;
   await evaluate(`document.getElementById('wifi-panel').scrollIntoView();`);
   await wait('!liveMonitorVisible && !polling');
   const offscreenReadingsStart=readingRequests.length, offscreenStatusStart=statusHistoryRequests.length;
@@ -342,23 +437,50 @@ try{
     document.getElementById('save-ble').click();`);
   await wait('!dirty && document.getElementById("ble-state").textContent==="操作可能"');
   let shot=await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});await writeFile(join(output,'desktop.png'),Buffer.from(shot.data,'base64'));
-  await evaluate(`document.querySelector('#input-cards').closest('details').open=true;fill('#input-cards','供給電圧 mV',3200);`);
-  check(await evaluate('dirty && config.channels[0].supplyMv===3200'),'circuit constants are editable without changing saved state');
-  await evaluate(`document.getElementById('save-inputs').click()`);await wait('!dirty');check(state.channels[0].supplyMv===3200,'saving applies validated circuit constants');
+  check(await evaluate(`[0,1,2].every(i=>{
+    const chart = document.getElementById('chart-'+i);
+    const details = document.getElementById(i===2 ? 'power-settings' : 'input-settings-'+i);
+    return chart.nextElementSibling===details && !details.open;
+  })`),'each live chart has its own collapsed settings immediately beneath it');
+  const originalKey2=cloneJSON(state.channels[1]), originalAcc=cloneJSON(state.acc);
+  await evaluate(`document.getElementById('input-settings-0').open=true;fill('#input-fields-0','供給電圧 mV',3200);`);
+  check(await evaluate('dirty && config.channels[0].supplyMv===3200 && !document.getElementById("input-settings-1").open'),
+    'opening and editing KEY1 leaves KEY2 collapsed');
+  await evaluate(`document.getElementById('input-settings-1').open=true;fill('#input-fields-1','供給電圧 mV',3150);
+    document.getElementById('power-settings').open=true;fill('#acc-fields','OFFしきい値 mV',2100);
+    document.getElementById('save-input-0').click();`);
+  await wait('saved.channels[0].supplyMv===3200 && !saving');
+  check(state.channels[0].supplyMv===3200 && state.channels[1].supplyMv===originalKey2.supplyMv && state.acc.thresholdMv===originalAcc.thresholdMv &&
+    await evaluate('config.channels[1].supplyMv===3150 && config.acc.thresholdMv===2100 && dirty'),
+    'saving KEY1 leaves the separate KEY2 and power drafts in the browser');
+  await evaluate(`document.getElementById('save-acc').click();`);
+  await wait('saved.acc.thresholdMv===2100 && !saving');
+  check(state.acc.thresholdMv===2100 && state.acc.enabled===originalAcc.enabled && state.channels[1].supplyMv===originalKey2.supplyMv,
+    'saving the GPIO34 threshold uses the existing power-off settings and preserves the lock option');
+  await evaluate(`fill('#acc-fields','OFFしきい値 mV',99);document.getElementById('save-acc').click();`);
+  await wait('document.querySelector("#acc-save .error")?.textContent.includes("範囲外")');
+  check(state.acc.thresholdMv===2100 && await evaluate('config.acc.thresholdMv===99'),
+    'an out-of-range power-off threshold leaves the saved value and pending input intact');
+  await evaluate(`document.getElementById('cancel-acc').click();document.getElementById('cancel-input-1').click();`);
+  await wait('!dirty');
   const referenceCenter=state.buttons[0].center, overlappingCenter=state.buttons[1].center;
-  await evaluate(`document.querySelector('[data-tab="buttons"]').click();document.querySelector('#button-cards details').open=true;fill('#button-cards','中心値',${overlappingCenter});document.querySelector('#button-cards .save-item').click();`);
-  await wait('document.querySelector("#button-cards .config-save .error")?.textContent.includes("重複")');
-  check(state.buttons[0].center===referenceCenter,'overlapping ranges are rejected without overwriting saved config');
-  await evaluate(`document.querySelector('#button-cards .cancel-item').click();`);await wait('!dirty');
+  await evaluate(`document.querySelector('[data-tab="buttons"]').click();openButtonRow(config.buttons[0].id);
+    fill('#button-fields','中心値',${overlappingCenter});document.getElementById('save-button').click();`);
+  await wait('document.querySelector("#button-feedback.error")?.textContent.includes("重複")');
+  await call('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+  await call('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+  check(state.buttons[0].center===referenceCenter && await evaluate(`document.getElementById('button-dialog').open &&
+    hasChanges() && buttonDraft.center===${overlappingCenter}`),'overlap leaves the editor and draft open, including after Escape');
+  await evaluate(`document.getElementById('discard-button').click();`);
+  check(await evaluate(`!hasChanges() && !document.getElementById('button-dialog').open && document.activeElement.dataset.buttonId===config.buttons[0].id`),
+    'discard closes the button editor and returns focus to its name');
   await evaluate(`document.getElementById('add-button').click();`);
-  check(await evaluate('document.getElementById("button-name-dialog").open && document.getElementById("button-name-input").value==="ボタン1"'),'adding a button opens a dialog with a unique default name');
-  await evaluate(`document.getElementById('button-name-form').requestSubmit();document.getElementById('add-button').click();`);
-  check(await evaluate('document.querySelectorAll(".button-card").length===10 && document.getElementById("button-name-input").value==="ボタン2"'),'submitting adds a card and advances the default name');
-  await evaluate(`document.getElementById('cancel-button-name').click();[...document.querySelectorAll('.learn-button')].at(-1).click();`);
+  check(await evaluate('document.getElementById("button-dialog").open && document.getElementById("button-name-input").value==="ボタン1" && config.buttons.length===9'),'adding opens the full editor with a suggested name');
+  await evaluate(`document.getElementById('learn-button').click();`);
   await wait('document.getElementById("learn-dialog").open && !document.getElementById("capture-1").disabled');
   check(await evaluate('currentStatus.inputModePaused && currentStatus.bleConnected && document.getElementById("learn-mv-0").textContent==="3050 mV" && document.getElementById("learn-mv-1").textContent==="2750 mV"'),'learning displays both measured voltages with key output paused and Bluetooth connected');
   await evaluate(`document.getElementById('capture-1').click();`);
-  check(state.buttons.length===9 && await evaluate(`config.buttons[9].center===null &&
+  check(state.buttons.length===9 && await evaluate(`buttonDraft.center===null &&
     document.getElementById('learn-confirmation').textContent==='KEY2 · 2750 mV' &&
     !document.getElementById('apply-learn').hidden`),'a captured value is held for confirmation without changing the draft or stored assignments');
   await evaluate(`document.getElementById('apply-learn').click();`);
@@ -367,75 +489,112 @@ try{
     'an overlapping sample leaves the dialog open and preserves stored assignments');
   await evaluate(`document.getElementById('close-learn').click();`);
   await wait('!currentStatus.inputModePaused && !inputModeRequest');
-  check(state.buttons.length===9 && await evaluate('config.buttons[9].center===null'),'cancel leaves the assignment untouched');
+  check(state.buttons.length===9 && await evaluate('buttonDraft.center===null && document.getElementById("button-dialog").open'),'cancel returns to the editor with the draft untouched');
   key2Millivolts=2500;
-  await evaluate(`fill('#button-cards','ボタン名','別カード編集中');[...document.querySelectorAll('.learn-button')].at(-1).click();`);
+  await evaluate(`config.buttons[0].name='別ボタン編集中';refreshDirty();document.getElementById('learn-button').click();`);
   await wait('!document.getElementById("capture-1").disabled && document.getElementById("learn-mv-1").textContent==="2500 mV"');
   delayInputResume=true;
   const beforeLearningTest=testedActions.length;
   await evaluate(`document.getElementById('capture-1').click();document.getElementById('apply-learn').click();`);
   await wait('!document.getElementById("learn-dialog").open');
+  check(await evaluate(`document.getElementById('button-dialog').open && buttonDraft.center===2500 && document.activeElement.id==='learn-button'`),
+    'saving a measurement returns to the same button editor with the new value');
   await evaluate(`
     const volumeId=config.buttons.find(button=>button.shortAction==='volume_up').id;
-    const test=document.querySelector('[data-button-id="'+volumeId+'"] button[aria-label="短押しをテスト"]');
+    document.getElementById('discard-button').click();openButtonRow(volumeId);
+    const test=document.querySelector('#button-fields button[aria-label="短押しをテスト"]');
     test.click();test.click();`);
   await wait('!document.getElementById("learn-dialog").open && !currentStatus.inputModePaused && !testPending');
   check(pausedTestRequests===0 && testedActions.slice(beforeLearningTest).join(',')==='volume_up',
     'testing immediately after learning waits for the resume response and queues no duplicate command');
   delayInputResume=false;
   check(state.buttons.length===10 && state.buttons[9].channel===1 && state.buttons[9].center===2500 &&
-    state.buttons[0].name!=='別カード編集中' && await evaluate('dirty && config.buttons[0].name==="別カード編集中"'),
-    'confirming learning saves the captured card and leaves other card drafts untouched');
-  await evaluate(`document.querySelector('#button-cards .cancel-item').click();`);
-  await evaluate(`config.buttons[9].name='<img src=x onerror=alert(1)>';renderButtons();`);
-  check(await evaluate('document.querySelectorAll("#button-cards img").length===0 && document.getElementById("button-cards").textContent.includes("<img")'),'user-defined labels render as text');
-  await evaluate(`globalThis.newCard='[data-button-id="'+config.buttons[9].id+'"]';
-    globalThis.testButtons=()=>[...document.querySelectorAll(newCard+' .button-actions button')];
+    state.buttons[0].name!=='別ボタン編集中' && await evaluate('dirty && config.buttons[0].name==="別ボタン編集中"'),
+    'confirming learning saves only the edited button');
+  await evaluate(`document.getElementById('discard-button').click();config.buttons[0]=clone(saved.buttons[0]);refreshDirty();
+    document.getElementById('add-button').click();`);
+  check(await evaluate(`document.getElementById('button-name-input').value==='ボタン2' && config.buttons.length===10`),'adding again suggests the next name without adding a row');
+  await evaluate(`document.getElementById('discard-button').click();config.buttons[9].name='<img src=x onerror=alert(1)>';renderButtons();`);
+  check(await evaluate('document.querySelectorAll("#button-list img").length===0 && document.getElementById("button-list").textContent.includes("<img")'),'user-defined labels render as text');
+  await evaluate(`openButtonRow('phone_on');`);
+  check(await evaluate(`!document.querySelector('#macro-list [data-macro-id="passcode"], #button-fields option[value="passcode"]') &&
+    document.querySelector('#button-fields button[aria-label="長押しをテスト"]').disabled`),
+    'the passcode preset is absent from the list and choices and Phone ON is unassigned');
+  await evaluate(`document.getElementById('discard-button').click();
+    globalThis.newButtonId=config.buttons[9].id;openButtonRow(newButtonId);
+    globalThis.testButtons=()=>[...document.querySelectorAll('#button-fields .button-actions button')];
     globalThis.setAction=(index,value)=>{
-      const select=document.querySelectorAll(newCard+' .button-actions select')[index];
+      const select=document.querySelectorAll('#button-fields .button-actions select')[index];
       select.value=value;select.dispatchEvent(new Event('change',{bubbles:true}));
     };`);
   check(await evaluate('testButtons().length===3 && testButtons().every(button=>button.disabled)'),
-    'unassigned actions cannot be tested from cards');
-  await evaluate(`document.getElementById('message').hidden=true;
-    document.querySelector('[data-button-id="phone_on"] button[aria-label="数字入力をテスト"]').click();`);
-  await wait('!document.getElementById("message").hidden && document.getElementById("message").textContent.includes("テストを開始")');
-  check(testedActions.at(-1)==='test_digits','the passcode card requests the sample digits action');
+    'unassigned actions cannot be tested from the editor');
   const cardActions=['play_pause','next','previous'];
   for (const [index, action] of cardActions.entries()) {
-    await evaluate(`setAction(${index},${JSON.stringify(action)});document.getElementById('message').hidden=true;testButtons()[${index}].click();`);
-    await wait('!document.getElementById("message").hidden && document.getElementById("message").textContent.includes("テストを開始")');
+    await evaluate(`setAction(${index},${JSON.stringify(action)});testButtons()[${index}].click();`);
+    await wait('document.getElementById("button-feedback").textContent.includes("テストを開始")');
   }
   check(testedActions.slice(-3).join(',')===cardActions.join(',') && state.buttons[9].shortAction==='none',
     'each test button previews its selected action without saving the assignment');
-  for (const action of ['siri_key','globe']) {
-    await evaluate(`setAction(2,${JSON.stringify(action)});document.getElementById('message').hidden=true;testButtons()[2].click();`);
-    await wait('!testPending && !document.getElementById("message").hidden && document.getElementById("message").textContent.includes("テストを開始")');
+  const beforeEditorStop=stopRequests;
+  macroBusy=true;
+  await wait('!document.getElementById("stop-button-test").hidden');
+  await evaluate(`document.getElementById('stop-button-test').click();`);
+  await wait('document.getElementById("stop-button-test").hidden');
+  check(stopRequests===beforeEditorStop+1 && await evaluate('document.getElementById("button-dialog").open'),
+    'an in-progress send can be stopped from the button editor');
+  for (const action of ['macro:siri_key','macro:globe']) {
+    await evaluate(`setAction(2,${JSON.stringify(action)});testButtons()[2].click();`);
+    await wait('!testPending && document.getElementById("button-feedback").textContent.includes("テストを開始")');
   }
-  check(testedActions.slice(-2).join(',')==='siri_key,globe','Siri and Globe can be tested directly from button assignments');
+  check(testedActions.slice(-2).join(',')==='macro:siri_key,macro:globe','custom Siri and Globe can be tested directly from button assignments');
   const beforeStaleTest=testedActions.length;
   await evaluate(`config.macros.find(macro=>macro.id==='maps').steps[0].key=35;
-    setAction(2,'maps');testButtons()[2].click();`);
-  await wait('document.getElementById("message").textContent.includes("機能の変更を保存")');
-  check(testedActions.length===beforeStaleTest,'a card does not test a stale macro definition');
+    setAction(2,'macro:maps');testButtons()[2].click();`);
+  await wait('document.getElementById("button-feedback").textContent.includes("機能の変更を保存")');
+  check(testedActions.length===beforeStaleTest,'the editor does not test a stale macro definition');
   await evaluate(`config.macros.find(macro=>macro.id==='maps').steps=clone(saved.macros.find(macro=>macro.id==='maps').steps);setAction(2,'previous');`);
   await evaluate(`
-    document.querySelector(newCard+' details').open=true;
-    fill(newCard,'ボタン名','追加したボタン');fill(newCard,'中心値',180);fill(newCard,'許容幅 ±',12);
-    document.querySelector(newCard+' .save-item').click();
+    fill('#button-fields','ボタン名','追加したボタン');fill('#button-fields','中心値',180);fill('#button-fields','許容幅 ±',12);
+    document.getElementById('save-button').click();
   `);
-  await wait('!dirty');
+  await wait('!document.getElementById("button-dialog").open && !dirty');
   check(state.buttons[9].name==='追加したボタン' && state.buttons[9].center===180 && state.buttons[9].tolerance===12 && state.buttons[9].shortAction==='play_pause',
-    'the captured card can be edited and saved with its action');
-  await evaluate(`document.querySelector(newCard+' .card-heading button').click();`);
-  await wait('!document.querySelector(newCard) && !dirty');
+    'the learned button can be edited and saved with its action');
+  await evaluate(`openButtonRow(newButtonId);document.getElementById('delete-button').click();`);
+  await wait('!document.getElementById("button-dialog").open && !config.buttons.some(button=>button.id===newButtonId) && !dirty');
   check(state.buttons.length===9,'confirmed deletion immediately removes the saved button');
+  await evaluate(`document.querySelector('[data-tab="settings"]').click();
+    const unit=document.querySelector('#input-fields-0 select');
+    unit.value='adc';unit.dispatchEvent(new Event('change'));`);
+  await wait('config.channels[0].mode==="adc"');
+  await evaluate(`document.querySelector('[data-tab="buttons"]').click();openButtonRow(config.buttons[0].id);
+    fill('#button-fields','中心値',700);document.getElementById('save-button').click();`);
+  await wait('!document.getElementById("button-dialog").open');
+  check(state.buttons[0].center===referenceCenter && await evaluate('config.buttons[0].center===700 && dirty'),
+    'a button recalibrated in a new input unit stays staged for the input-settings save');
+  await evaluate(`document.querySelector('[data-tab="settings"]').click();document.getElementById('cancel-input-0').click();`);
+  check(await evaluate(`!dirty && config.buttons[0].center===${referenceCenter}`),'discarding the input change restores the saved button calibration');
+  const originalInputs=cloneJSON({channels:state.channels,buttons:state.buttons,outputEnabled:state.outputEnabled});
+  await evaluate(`for (const i of [0,1]) {
+    const unit = document.querySelector('#input-fields-'+i+' select');
+    unit.value='adc';unit.dispatchEvent(new Event('change'));
+  }
+  fill('#input-fields-0','未押下の中心値',3900);
+  for (const button of config.buttons.filter(button=>button.channel===0)) button.center=saved.buttons.find(item=>item.id===button.id).center;
+  document.getElementById('save-input-0').click();`);
+  await wait('saved.channels[0].mode==="adc" && !saving');
+  check(state.channels[1].mode===originalInputs.channels[1].mode && !state.outputEnabled &&
+    await evaluate('config.channels[1].mode==="adc" && config.channels[1].idleCenter===null && dirty'),
+    'saving a recalibrated input leaves the other pending unit change untouched');
+  assert.deepEqual(state.buttons.filter(button=>button.channel===1),originalInputs.buttons.filter(button=>button.channel===1));
+  await evaluate(`api('config','PATCH',${JSON.stringify(originalInputs)}).then(openWorkspace);`);
   key2Millivolts=3100;
   await wait('currentStatus.readings[1].mv===3100');
   const pausesBeforeIdleCapture=inputModeRequests.length;
   check(await evaluate(`document.querySelector('[data-tab="settings"]').click();
-    document.querySelector('#input-cards').closest('details').open=true;
-    globalThis.idleFields=[...document.querySelectorAll('#input-cards .field-with-action')];
+    for (const i of [0,1]) document.getElementById('input-settings-'+i).open=true;
+    globalThis.idleFields=[...document.querySelectorAll('.monitor-input-fields .field-with-action')];
     lastReadingAt=performance.now()-1500;
     idleFields[0].querySelector('button').click();
     !dirty && document.getElementById('message').textContent.includes('最新の測定値がありません')`),
@@ -447,17 +606,21 @@ try{
       config.channels[0].idleCenter===3050 && config.channels[1].idleCenter===3100 &&
       idleFields.map(row=>row.querySelector('input').value).join(',')==='3050,3100'`),
     'both idle capture buttons update their fields immediately without a modal');
-  await evaluate(`document.getElementById('save-inputs').click();`);await wait('!dirty');
+  await evaluate(`document.getElementById('save-input-0').click();`);
+  await wait('saved.channels[0].idleCenter===3050 && !saving');
+  await evaluate(`document.getElementById('save-input-1').click();`);await wait('!dirty');
   check(inputModeRequests.length===pausesBeforeIdleCapture && state.channels[0].idleCenter===3050 && state.channels[1].idleCenter===3100,
     'idle values can be saved without pausing Bluetooth');
   await evaluate(`document.querySelector('[data-tab="macros"]').click();`);
   check(await evaluate(`document.querySelector('[data-tab="macros"]').textContent==='機能割当' &&
     [...document.querySelectorAll('#macro-list button')].every((row,i)=>row.textContent===[...config.functions,...config.macros][i].name && !row.children.length) &&
     !document.querySelector('#tab-macros .step')`), 'feature assignments list only function names');
-  check(await evaluate(`const choices=document.querySelector('[data-button-id="mode"] .button-actions > :last-child select');
+  check(await evaluate(`document.querySelector('[data-tab="buttons"]').click();openButtonRow('mode');
+    const choices=document.querySelector('#button-fields .button-actions > :last-child select');
     [...choices.options].filter(option=>option.value!=='none').every(option=>
-      [...document.querySelectorAll('#macro-list [data-macro-id]')].some(row=>row.dataset.macroId===option.value&&row.textContent===option.textContent))`),
-    'all built-in choices in button assignments have a corresponding feature editor');
+      [...document.querySelectorAll('#macro-list li')].some(row=>row.dataset.orderId===option.value&&row.textContent===option.textContent))`),
+    'all choices in button assignments have a corresponding feature editor');
+  await evaluate(`document.getElementById('discard-button').click();document.querySelector('[data-tab="macros"]').click()`);
   check(await evaluate(`globalThis.openFeature=id=>document.querySelector('#macro-list [data-macro-id="'+id+'"]').click();
     openFeature('youtube');
     const initial=document.querySelector('#macro-fields .shortcut-value').textContent;
@@ -481,6 +644,21 @@ try{
   await evaluate(`document.getElementById('shortcut-cancel').click();document.getElementById('discard-macro').click();document.querySelector('[data-tab="settings"]').click();
     document.getElementById('output-enabled-input').click();document.getElementById('save-general').click();`);
   await wait('saved.outputEnabled && !saving');
+  await evaluate(`document.querySelector('[data-tab="macros"]').click();openFeature('eisu');
+    document.querySelector('#macro-fields .open-shortcut').click();`);
+  check(await evaluate(`const key=document.querySelector('#shortcut-keys [data-key="145"]');
+    const presetSelected=key.textContent==='英数' && key.getAttribute('aria-pressed')==='true' &&
+      document.getElementById('shortcut-selection').textContent==='英数';
+    key.click();
+    const cleared=document.getElementById('shortcut-test').disabled;
+    key.click();
+    presetSelected && cleared && document.getElementById('shortcut-selection').textContent==='英数'`),
+    'a custom Eisu function matches the standalone key in the picker, which can be selected and cleared');
+  await evaluate(`document.getElementById('shortcut-test').click();`);
+  await wait('!testPending && document.getElementById("shortcut-feedback").textContent.includes("送信を開始")');
+  check(JSON.stringify(testedMacros.at(-1))===JSON.stringify([{type:'chord',key:145,modifiers:0}]),
+    'the Eisu test sends LANG2 as a single keyboard key');
+  await evaluate(`document.getElementById('shortcut-cancel').click();document.getElementById('discard-macro').click();`);
   await evaluate(`document.querySelector('[data-tab="macros"]').click();openFeature('volume_up');`);
   check(await evaluate(`macroDraft.steps[0].usage===233 && document.getElementById('delete-macro').hidden &&
     document.querySelector('#macro-fields .step select').selectedOptions[0].textContent==='メディアキー'`),
@@ -491,13 +669,16 @@ try{
     document.getElementById('save-macro').click();`);
   await wait('!document.getElementById("macro-dialog").open && saved.functions[0].name==="音量調整"');
   check(state.functions[0].steps[0].usage===226 && state.buttons.find(button=>button.id==='plus').shortAction==='volume_up' &&
-    await evaluate('document.querySelector(\'[data-button-id="plus"] .button-actions select\').selectedOptions[0].textContent==="音量調整"'),
+    await evaluate(`document.querySelector('[data-tab="buttons"]').click();openButtonRow('plus');
+      document.querySelector('#button-fields .button-actions select').selectedOptions[0].textContent==='音量調整' &&
+      [...document.querySelectorAll('#button-fields .button-actions select')].slice(1).every(select=>select.disabled)`),
     'editing a preset changes the selected action label and steps without reassigning the physical button');
+  await evaluate(`document.getElementById('discard-button').click();document.querySelector('[data-tab="macros"]').click()`);
   await evaluate(`openFeature('maps');fill('#macro-fields','機能名','地図の変更');document.getElementById('save-macro').click();`);
   await wait('!document.getElementById("macro-dialog").open && saved.macros[0].name==="地図の変更"');
   await evaluate(`document.querySelector('[data-tab="macros"]').click();openFeature('siri');document.querySelector('#macro-fields .open-shortcut').click();`);
   check(await evaluate(`const keys=[...document.querySelectorAll('#shortcut-keys [data-key]')].map(button=>+button.dataset.key).sort((a,b)=>a-b);
-    keys.length===112 && keys.every((key,index)=>key===index+4) &&
+    keys.length===113 && keys.slice(0,-1).every((key,index)=>key===index+4) && keys.at(-1)===145 &&
     document.querySelector('#shortcut-keys [data-key="57"]').textContent==='Caps Lock' &&
     document.querySelector('#shortcut-keys [data-key="74"]').textContent==='Home' &&
     document.querySelector('#shortcut-more [data-key="115"]').textContent==='F24'`),
@@ -586,24 +767,24 @@ try{
       document.querySelector('#macro-fields .shortcut-value').textContent==='地球儀＋S'`),
     'the keyboard picker tests and applies Globe plus S as one chord');
   await evaluate(`document.getElementById('discard-macro').click();document.getElementById('add-macro').click();`);
-  check(await evaluate(`document.getElementById("macro-dialog").open && config.macros.length===5 &&
-    document.querySelectorAll("#macro-list button").length===16`),'adding a function opens a draft without putting it in the list');
+  check(await evaluate(`document.getElementById("macro-dialog").open && config.macros.length===6 &&
+    document.querySelectorAll("#macro-list button").length===11`),'adding a function opens a draft without putting it in the list');
   await call('Emulation.setDeviceMetricsOverride',{width:820,height:1180,deviceScaleFactor:1,mobile:true});
   check(await evaluate(`for (let i=0;i<16;i++) {
       [...document.querySelectorAll('#macro-fields button')].find(button=>button.textContent==='ステップ追加').click();
     }
-    const editor=document.getElementById('macro-scroll'), toolbar=document.querySelector('.macro-dialog-header');
+    const editor=document.getElementById('macro-scroll'), toolbar=document.querySelector('#macro-dialog .editor-header');
     editor.scrollHeight>editor.clientHeight && toolbar.getBoundingClientRect().bottom<=editor.getBoundingClientRect().top &&
       toolbar.getBoundingClientRect().top>=0`),
     'a long editor scrolls internally and keeps its save and discard buttons visible on a tablet');
   shot=await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});await writeFile(join(output,'function-editor.png'),Buffer.from(shot.data,'base64'));
   await call('Emulation.setDeviceMetricsOverride',{width:1280,height:1000,deviceScaleFactor:1,mobile:false});
   await evaluate(`document.getElementById('discard-macro').click();`);
-  check(state.macros.length===5 && await evaluate('!document.getElementById("macro-dialog").open && config.macros.length===5'),
+  check(state.macros.length===6 && await evaluate('!document.getElementById("macro-dialog").open && config.macros.length===6'),
     'discarding a new function adds nothing');
   await evaluate(`document.getElementById('add-macro').click();fill('#macro-fields','機能名','');document.getElementById('save-macro').click();`);
   await wait('document.getElementById("macro-feedback").classList.contains("error")');
-  check(state.macros.length===5 && await evaluate('document.getElementById("macro-dialog").open && macroDraft.name===""'),
+  check(state.macros.length===6 && await evaluate('document.getElementById("macro-dialog").open && macroDraft.name===""'),
     'a rejected save leaves the editor open and retains the input');
   await evaluate(`fill('#macro-fields','機能名','地球儀テスト');
     {const operation=document.querySelector('#macro-fields .step select');
@@ -612,82 +793,192 @@ try{
     document.querySelector('#shortcut-modifiers [data-globe]').click();
     document.querySelector('#shortcut-keys [data-key="30"]').click();
     document.getElementById('shortcut-apply').click();document.getElementById('save-macro').click()`);
-  await wait('!document.getElementById("macro-dialog").open && saved.macros.length===6');
+  await wait('!document.getElementById("macro-dialog").open && saved.macros.length===7');
   check(state.macros.at(-1).name==='地球儀テスト' && state.macros.at(-1).steps[0].globe && state.macros.at(-1).steps[0].key===0 &&
     await evaluate('document.querySelector("#macro-list li:last-child button").textContent==="地球儀テスト"'),
     'saving closes the dialog and adds the saved name to the list');
+  await evaluate(`openFeature('volume_up');document.getElementById('duplicate-macro').click();`);
+  check(state.macros.length===7 && await evaluate(`document.getElementById('macro-dialog').open && macroGroup==='macros' &&
+    macroDraft.id!=='volume_up' && macroDraft.name==='音量調整（コピー）' && macroDraft.steps[0].usage===226 &&
+    document.getElementById('duplicate-macro').hidden`),
+    'duplicating a preset opens an independent custom draft with the original steps');
+  await evaluate(`document.getElementById('discard-macro').click();`);
+  check(state.macros.length===7 && await evaluate(`!document.getElementById('macro-dialog').open &&
+    !document.querySelector('#macro-list li:last-child').textContent.includes('コピー') &&
+    document.activeElement.dataset.macroId==='volume_up'`),
+    'discarding the duplicate adds nothing and returns focus to the source');
+  const originalFunction = cloneJSON(state.macros.at(-1));
+  const originalButtons = cloneJSON(state.buttons);
+  await evaluate(`openFeature(config.macros.at(-1).id);document.getElementById('duplicate-macro').click();
+    fill('#macro-fields','HIDキー番号（10進数）',22);document.getElementById('save-macro').click();`);
+  await wait('!document.getElementById("macro-dialog").open && saved.macros.length===8');
+  const copy = state.macros.at(-1);
+  assert.deepEqual(state.macros.at(-2),originalFunction);
+  assert.deepEqual(state.buttons,originalButtons);
+  check(copy.id!==originalFunction.id && copy.name==='地球儀テスト（コピー）' &&
+    copy.steps[0].key===22 && copy.steps[0].globe &&
+    await evaluate(`document.querySelector('[data-tab="buttons"]').click();openButtonRow('mode');
+      !!document.querySelector('#button-fields option[value="macro:${copy.id}"]')`),
+    'saving a duplicate makes it assignable and preserves the source and existing assignments');
+  await evaluate(`document.getElementById('discard-button').click();document.querySelector('[data-tab="macros"]').click()`);
+  await evaluate(`openFeature(config.macros.at(-1).id);
+    document.getElementById('delete-macro').click();document.getElementById('save-macro').click();`);
+  await wait('!document.getElementById("macro-dialog").open && saved.macros.length===7');
   const customAction='macro:'+state.macros.at(-1).id;
-  await dragFunction('volume_up',customAction);
+  await dragAssignment('macro-list','volume_up',customAction);
   await wait('saved.functionOrder.endsWith(",volume_up") && !saving');
   check(state.functionOrder.endsWith(customAction+',volume_up') &&
-    await evaluate('document.querySelector("#macro-list li:last-child").dataset.action==="volume_up" && !document.getElementById("macro-dialog").open'),
+    await evaluate('document.querySelector("#macro-list li:last-child").dataset.orderId==="volume_up" && !document.getElementById("macro-dialog").open'),
     'a mouse drag moves a preset past a custom function, saves the order and leaves the editor closed');
   rejectNextOrderSave=true;
-  await dragFunction('volume_up','volume_down');
+  await dragAssignment('macro-list','volume_up','volume_down');
   await wait('document.getElementById("message").textContent.includes("並び順を保存できませんでした")');
   check(state.functionOrder.endsWith(',volume_up') &&
-    await evaluate('document.querySelector("#macro-list li:last-child").dataset.action==="volume_up" && !dirty'),
+    await evaluate('document.querySelector("#macro-list li:last-child").dataset.orderId==="volume_up" && !dirty'),
     'a failed order save restores the previous arrangement');
   const calibratedButtons=cloneJSON(state.buttons), configuredSsid=state.ssid;
+  await evaluate(`document.querySelector('[data-tab="buttons"]').click();`);
+  await dragAssignment('button-list','power:off','phone_on');
+  await wait('saved.buttonOrder.startsWith("call,power:off,phone_on,") && !saving');
+  check(state.buttonOrder.startsWith('call,power:off,phone_on,') &&
+    await evaluate('document.querySelector("#button-list li:nth-child(2)").dataset.orderId==="power:off" && !document.getElementById("button-dialog").open'),
+    'a mouse drag can reorder the fixed power buttons without opening the editor');
+  assert.deepEqual(state.buttons,calibratedButtons);
   await evaluate(`document.querySelector('[data-tab="settings"]').click();document.getElementById('reset-functions').click();`);
   await wait('!saving && saved.functions[0].name==="音量＋（連続）"');
   assert.deepEqual(state.buttons,calibratedButtons);
-  check(state.functions[0].steps[0].usage===233 && state.macros[0].name===fixture().macros[0].name &&
+  check(state.functions.length===5 && state.functions[0].steps[0].usage===233 && state.macros[0].name==='地図の変更' &&
     state.macros.at(-1).name==='地球儀テスト' && state.outputEnabled && state.ssid===configuredSsid,
     'the settings reset restores all preset steps and names while preserving custom functions and device settings');
+  const powerOffMacro='macro:'+state.macros.at(-1).id;
+  await evaluate(`document.querySelector('[data-tab="buttons"]').click();openButtonRow('power:off');
+    selectPowerAction(${JSON.stringify(powerOffMacro)});document.getElementById('save-button').click();`);
+  await wait(`!document.getElementById('button-dialog').open && saved.powerActions.off===${JSON.stringify(powerOffMacro)}`);
   await evaluate(`document.querySelector('[data-tab="macros"]').click();`);
   check(await evaluate(`openFeature(config.macros.at(-1).id);document.querySelector('#macro-fields .open-shortcut').click();
     document.querySelector('#shortcut-modifiers [data-globe]').getAttribute('aria-pressed')==='true' &&
     !document.querySelector('#shortcut-keys [data-key][aria-pressed="true"]')`),
     'reopening a saved Globe-only chord retains its selection');
   await evaluate(`document.getElementById('shortcut-cancel').click();document.getElementById('delete-macro').click();`);
-  check(state.macros.length===6 && await evaluate('document.getElementById("macro-dialog").open && document.getElementById("macro-feedback").textContent.includes("保存すると")'),
+  check(state.macros.length===7 && await evaluate('document.getElementById("macro-dialog").open && document.getElementById("macro-feedback").textContent.includes("保存すると")'),
     'deletion stays in the editor until the user saves');
   await evaluate(`document.getElementById('discard-macro').click();openFeature(config.macros.at(-1).id);
     document.getElementById('delete-macro').click();document.getElementById('save-macro').click();`);
-  await wait('!document.getElementById("macro-dialog").open && saved.macros.length===5');
-  check(state.macros.length===5,'saving a staged deletion removes the function');
+  await wait('!document.getElementById("macro-dialog").open && saved.macros.length===6');
+  check(state.macros.length===6 && state.powerActions.off==='none' && state.powerActions.on==='next',
+    'deleting an assigned function clears only its power assignment');
   await evaluate(`document.querySelector('[data-tab="settings"]').click();`);
-  check(await evaluate(`currentStatus.passcodeSet===true && !document.querySelector('#passcode-form, #passcode') &&
-    !document.querySelector('#general-fields').textContent.includes('パスコード')`),
-    'device settings omit the passcode card and controls when a legacy passcode is stored');
+  check(await evaluate(`!document.querySelector('#tab-settings').textContent.includes('パスコード')`),
+    'device settings omit retired passcode controls');
   check(await evaluate(`api('backup').then(data=>!('passcode' in data)&&!('wifiPassword' in data)&&!('adminPassword' in data))`),'backup contains no secret fields');
   const imported=fixture();imported.name='復元テスト';imported.ssid='other-network';imported.outputEnabled=true;
+  imported.version=1;
+  delete imported.powerActions;imported.acc.enabled=true;
+  imported.buttons.find(button=>button.id==='mode').shortAction='home';
   const importFile=join(profile,'restore.json');await writeFile(importFile,JSON.stringify(imported));
   const doc=await call('DOM.getDocument');const input=await call('DOM.querySelector',{nodeId:doc.root.nodeId,selector:'#restore-file'});
   await call('DOM.setFileInputFiles',{nodeId:input.nodeId,files:[importFile]});
   await wait('config.name==="復元テスト"');
-  check(await evaluate('dirty && config.outputEnabled===false && config.ssid===saved.ssid'),'restore stages validated config, disables output and preserves network');
+  check(await evaluate(`dirty && config.version===saved.version && config.outputEnabled===false && config.ssid===saved.ssid &&
+    config.buttons.find(button=>button.id==='mode').shortAction==='none' && config.powerActions.off==='power_lock'`),
+    'restore migrates a legacy backup, clears retired defaults, disables output and preserves network');
   await evaluate(`document.querySelector('[data-tab="macros"]').click();openFeature('maps');
     fill('#macro-fields','機能名','復元後の機能');document.getElementById('save-macro').click();
     document.querySelector('[data-tab="settings"]').click();`);
   check(state.macros[0].name!=='復元後の機能' && await evaluate('config.macros[0].name==="復元後の機能" && previewingConfig && !document.getElementById("macro-dialog").open'),
     'saving a function during restore updates the import draft without applying it to the device');
+  await evaluate(`document.querySelector('[data-tab="buttons"]').click();openButtonRow('mode');
+    fill('#button-fields','ボタン名','復元後のボタン');document.getElementById('save-button').click();`);
+  await wait('!document.getElementById("button-dialog").open');
+  check(state.buttons.find(button=>button.id==='mode').name!=='復元後のボタン' &&
+    await evaluate(`document.querySelector('#button-list [data-button-id="mode"]').textContent==='復元後のボタン' && previewingConfig`),
+    'saving a button during restore updates the list and the import draft only');
+  await evaluate(`document.querySelector('[data-tab="settings"]').click();`);
   const invalid=cloneJSON(imported);invalid.channels=[null,null];await writeFile(importFile,JSON.stringify(invalid));
   await call('DOM.setFileInputFiles',{nodeId:input.nodeId,files:[importFile]});
   await wait('document.getElementById("message").textContent.includes("不正")');
   check(await evaluate('config.name==="復元テスト" && config.channels[0]!==null'),'malformed import leaves the current draft intact');
-  await evaluate(`document.getElementById('cancel-preview').click();document.querySelector('[data-tab="buttons"]').click()`);
+  await evaluate(`document.getElementById('cancel-preview').click();document.querySelector('[data-tab="buttons"]').click();
+    document.getElementById('message').hidden=true;`);
   await call('Emulation.setDeviceMetricsOverride',{width:390,height:844,deviceScaleFactor:1,mobile:true});
   await new Promise(r=>setTimeout(r,300));
+  await call('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+  await evaluate('window.scrollTo(0,0)');
+  await touchAssignment('button-list','phone_on','call');
+  await wait('saved.buttonOrder.startsWith("phone_on,call,power:off,") && !saving');
+  check(state.buttonOrder.startsWith('phone_on,call,power:off,') && await evaluate('!document.getElementById("button-dialog").open'),
+    'a mobile long press drag reorders buttons and saves the new order');
+  await touchAssignment('button-list','phone_on');
+  await wait('document.getElementById("button-dialog").open');
+  check(await evaluate('buttonDraft.id==="phone_on"'),'a short tap still opens button details');
+  await evaluate(`document.getElementById('discard-button').click();document.querySelector('[data-tab="macros"]').click();window.scrollTo(0,0);`);
+  await touchAssignment('macro-list','volume_down','next');
+  await wait('saved.functionOrder.startsWith("play_pause,next,volume_down,") && !saving');
+  check(state.functionOrder.startsWith('play_pause,next,volume_down,') && await evaluate('!document.getElementById("macro-dialog").open'),
+    'a mobile long press drag reorders functions without opening the editor');
+  await call('Emulation.setTouchEmulationEnabled',{enabled:false});
+  await evaluate(`document.querySelector('[data-tab="buttons"]').click();window.scrollTo(0,0);`);
   check(await evaluate('document.documentElement.scrollWidth <= innerWidth'),'mobile viewport has no horizontal page overflow');
   shot=await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});await writeFile(join(output,'mobile.png'),Buffer.from(shot.data,'base64'));
+  await evaluate(`openButtonRow('mode');`);
+  check(await evaluate(`{
+    const dialog=document.getElementById('button-dialog'), scroll=document.getElementById('button-scroll');
+    const save=document.getElementById('save-button').getBoundingClientRect();
+    dialog.getBoundingClientRect().width<=innerWidth && scroll.scrollWidth<=scroll.clientWidth && save.top>=0 && save.bottom<=innerHeight;
+  }`),'button details fit the mobile screen and keep saving accessible');
+  shot=await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});await writeFile(join(output,'button-editor.png'),Buffer.from(shot.data,'base64'));
+  await evaluate(`document.getElementById('discard-button').click();`);
+  await evaluate(`document.querySelector('[data-tab="settings"]').click();
+    const power=document.getElementById('power-settings');power.open=true;
+    power.closest('section').scrollIntoView({block:'start'});`);
+  check(await evaluate(`{
+    const fields=document.getElementById('acc-fields');
+    const save=document.getElementById('save-acc').getBoundingClientRect();
+    document.documentElement.scrollWidth<=innerWidth && fields.scrollWidth<=fields.clientWidth && save.bottom<=innerHeight;
+  }`),'the GPIO34 settings and save control fit a mobile screen below its chart');
+  shot=await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});await writeFile(join(output,'power-settings.png'),Buffer.from(shot.data,'base64'));
   fixtureCsrf='next-boot-csrf';
   await call('Network.clearBrowserCookies');await call('Page.reload');
   await wait('typeof csrf !== "undefined" && csrf==="next-boot-csrf" && !document.getElementById("workspace").hidden && currentStatus !== undefined');
   check(await evaluate('csrf==="next-boot-csrf" && !document.getElementById("login-form")'),'fresh browser retrieves a new device token without a password or session cookie');
   check(state.functionOrder.endsWith(',volume_up') &&
-    await evaluate(`!document.querySelector('#macro-list [data-action="'+${JSON.stringify(customAction)}+'"]')`) &&
-    await evaluate('document.querySelector("#macro-list li:last-child").dataset.action==="volume_up"'),
-    'a reload restores the saved arrangement without showing the deleted function');
+    await evaluate(`!document.querySelector('#macro-list [data-order-id="'+${JSON.stringify(customAction)}+'"]')`) &&
+    await evaluate(`document.querySelector('#macro-list li:last-child').dataset.orderId==='volume_up' &&
+      document.querySelector('#button-list li:first-child').dataset.orderId==='phone_on'`),
+    'a reload restores both saved arrangements and omits deleted functions');
   check(await evaluate(`fetch('/api/stop',{method:'POST'}).then(r=>r.status===403)`),'local access still rejects writes without CSRF');
   await evaluate(`document.querySelector('[data-tab="settings"]').click();globalThis.editingInput=document.querySelector('#general-fields input[type=text]');editingInput.focus();editingInput.value='端末で入力中';editingInput.dispatchEvent(new Event('input',{bubbles:true}));`);
   await new Promise(r=>setTimeout(r,650));
   check(await evaluate('document.activeElement===editingInput && editingInput.value==="端末で入力中"'),'telemetry polling preserves text field focus and draft input');
   await evaluate(`document.getElementById('save-general').click()`);await wait('!dirty');
   check(state.name==='端末で入力中','local network can save configuration without Web login');
+  check(wifiScanRequests.length===0 && await evaluate(`document.getElementById('wifi-ssid').matches('input') &&
+    document.getElementById('choose-wifi-ssid').textContent==='SSIDを選ぶ' &&
+    !document.querySelector('#wifi-form button[id="wifi-scan"]')`), 'the Wi-Fi form has manual entry and a chooser without a separate scan button');
+  const beforePickerSaves=savedWifiRequests.length;
+  wifiScanDropAck=true;wifiScanStallResult=true;
+  await evaluate(`fill('#wifi-form','SSID','Manual draft');fill('#wifi-form','Wi-Fiパスワード','draft-pass-123');
+    document.getElementById('choose-wifi-ssid').click();`);
+  check(await evaluate(`document.getElementById('wifi-picker-dialog').open &&
+    document.getElementById('wifi-picker-status').textContent.includes('検索しています')`), 'opening the SSID chooser starts scanning immediately');
+  await wait('document.getElementById("wifi-picker-status").textContent.includes("応答を待ちながら")');
+  await wait('!document.getElementById("wifi-networks").hidden');
+  check(wifiScanRuns===1 && wifiScanRequests.length>=2 && !!wifiScanRequests[0] && wifiScanRequests.every(id=>id===wifiScanRequests[0]) &&
+    await evaluate(`document.getElementById('wifi-ssid').value==='Manual draft' && document.getElementById('wifi-password').value==='draft-pass-123' &&
+    document.querySelectorAll('#wifi-networks button')[1].textContent.includes('車内 <Wi-Fi> & "SSID"')`),
+    'scan recovery keeps the same search and preserves draft input until an SSID is selected');
+  await evaluate(`document.querySelectorAll('#wifi-networks button')[1].click();`);
+  await wait('!document.getElementById("wifi-picker-dialog").open && document.activeElement.id==="choose-wifi-ssid"');
+  check(await evaluate(`document.getElementById('wifi-ssid').value==='車内 <Wi-Fi> & "SSID"' &&
+    !document.getElementById('wifi-password').value && document.getElementById('wifi-open-network').checked`),
+    'choosing an open network closes the dialog and fills the exact SSID');
+  await evaluate(`document.getElementById('choose-wifi-ssid').click();`);
+  await wait('!document.getElementById("wifi-networks").hidden');
+  await evaluate(`document.querySelector('#wifi-networks button').click();`);
+  check(wifiScanRuns===2 && savedWifiRequests.length===beforePickerSaves &&
+    await evaluate(`document.getElementById('wifi-ssid').value==='TestHome24' && !document.getElementById('wifi-open-network').checked && wifiDirty`),
+    'reopening the chooser starts a fresh scan and selecting a network leaves it unsaved');
   await evaluate(`
-    document.getElementById('wifi-ssid').value='TestHome24';document.getElementById('wifi-ssid').dispatchEvent(new Event('input',{bubbles:true}));
     document.getElementById('wifi-password').value='test-pass-123';document.getElementById('wifi-password').dispatchEvent(new Event('input',{bubbles:true}));
     document.getElementById('wifi-password').focus();
   `);
@@ -740,7 +1031,7 @@ try{
   await wait('document.getElementById("wifi-feedback").textContent.includes("新しいWi-Fi")');
   check(await evaluate('document.getElementById("wifi-ssid").value==="DifferentNetwork" && wifiDirty'),'failed Wi-Fi save retains the draft and displays a persistent error');
   await evaluate(`document.getElementById('wifi-ssid').value='TestHome24';document.getElementById('wifi-ssid').dispatchEvent(new Event('input',{bubbles:true}));document.getElementById('wifi-form').requestSubmit();`);await wait('!wifiDirty');
-  check(!Object.hasOwn(savedWifiRequests.at(-1),'password')&&wifiPasswordSet,'empty password for the saved SSID preserves the stored credential');
+  check(!Object.hasOwn(savedWifiRequests.at(-1),'password')&&wifiProfiles[0].passwordSet,'empty password for the saved SSID preserves the stored credential');
   rejectNextWifiSave=true;
   await evaluate(`fill('#wifi-form','Wi-Fiパスワード','updated-pass-123');document.getElementById('wifi-form').requestSubmit();`);
   await wait('document.getElementById("wifi-feedback").textContent.includes("保存できませんでした")');
@@ -748,6 +1039,26 @@ try{
   fixtureCsrf='restarted-token';const priorWifiSaves=savedWifiRequests.length;
   await evaluate(`document.getElementById('wifi-form').requestSubmit()`);await wait('!wifiDirty');
   check(savedWifiRequests.length===priorWifiSaves+1&&await evaluate('csrf==="restarted-token" && document.getElementById("wifi-password").value==="updated-pass-123"'),'device token refresh retries a rejected save once without losing input');
+  await evaluate(`document.getElementById('wifi-add').click();fill('#wifi-form','SSID','CarHotspot');
+    document.getElementById('wifi-open-network').click();document.getElementById('wifi-form').requestSubmit();`);
+  await wait('document.querySelectorAll("#wifi-saved-profiles li").length===2 && !wifiSaving');
+  check(wifiProfiles.map(profile=>profile.ssid).join(',')==='TestHome24,CarHotspot' &&
+    savedWifiRequests.at(-1).password==='' && wifiProfiles[0].passwordSet && !wifiProfiles[1].passwordSet,
+    'adding an open network preserves the original SSID, credential and priority');
+  wifiState='connected';wifiConnectedSsid='CarHotspot';
+  await wait('document.getElementById("wifi-connection-state").textContent==="接続成功：CarHotspot"');
+  check(await evaluate(`document.getElementById('wifi-lan-detail').textContent.includes('CarHotspot') &&
+    !JSON.stringify(currentStatus.wifiProfiles).includes('updated-pass-123')`),
+    'fallback shows the actual connected SSID without exposing credentials');
+  await evaluate(`document.querySelector('[aria-label="CarHotspotを編集"]').click();`);
+  check(await evaluate(`document.getElementById('wifi-ssid').value==='CarHotspot' &&
+    document.getElementById('wifi-open-network').checked && !document.getElementById('wifi-password').value`),
+    'editing a saved profile shows its own password status');
+  await evaluate(`document.querySelector('[aria-label="CarHotspotを削除"]').click();`);
+  await wait('document.querySelectorAll("#wifi-saved-profiles li").length===1 && !wifiSaving');
+  check(wifiProfiles[0].ssid==='TestHome24' && await evaluate('document.getElementById("wifi-ssid").value==="TestHome24"'),
+    'deleting one SSID keeps the other and moves the editor to it');
+  wifiConnectedSsid='';
   const beforeDesktopFocus=inputModeRequests.length;
   await evaluate(`document.getElementById('wifi-password').focus();document.getElementById('wifi-ssid').focus()`);
   check(inputModeRequests.length===beforeDesktopFocus,'desktop password focus does not pause key output');
@@ -761,15 +1072,16 @@ try{
   delayInputMode=true;delayInputResume=true;
   const beforeTouchTest=testedActions.length, beforeTouchPause=inputModeRequests.length;
   await evaluate(`const volumeId=config.buttons.find(button=>button.shortAction==='volume_up').id;
-    const card=document.querySelector('[data-button-id="'+volumeId+'"]');
-    card.querySelector('input[type="text"]').focus();
-    card.querySelector('button[aria-label="短押しをテスト"]').click();`);
+    openButtonRow(volumeId);
+    document.getElementById('button-name-input').focus();
+    document.querySelector('#button-fields button[aria-label="短押しをテスト"]').click();`);
   await wait('!inputModeRequest && !testPending');
-  check(await evaluate('!activeInputField() && document.getElementById("message").textContent.includes("テストを開始")') &&
+  check(await evaluate('!activeInputField() && document.getElementById("button-feedback").textContent.includes("テストを開始")') &&
     pausedTestRequests===0 && testedActions.slice(beforeTouchTest).join(',')==='volume_up' &&
     inputModeRequests.slice(beforeTouchPause).map(request=>request.enabled).join(',')==='true,false',
     'one touchscreen test click closes a focused field and waits for its in-flight pause and resume');
   delayInputMode=false;delayInputResume=false;
+  await evaluate(`document.getElementById('discard-button').click();`);
   await evaluate(`document.querySelector('[data-tab="settings"]').click();document.getElementById('wifi-password').focus()`);
   await wait('currentStatus.inputModePaused && !inputModeRequest');
   check(await evaluate(`document.activeElement.id==='wifi-password' && currentStatus.bleReady &&

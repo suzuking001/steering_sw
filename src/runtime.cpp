@@ -12,7 +12,11 @@ struct Guard {
   ~Guard() { xSemaphoreGive(m); }
 };
 int median(const int* values) { int v[5]; std::copy(values, values + 5, v); std::sort(v, v + 5); return v[2]; }
-Step chord(int key, int modifiers) { Step s; s.type = "chord"; s.key = key; s.modifiers = modifiers; return s; }
+const Macro* powerFunction(const Config& config, const std::string& action) {
+  if (action != kPowerLockAction) return findAction(config, action);
+  static const Macro lock{kPowerLockAction, "画面ロック", {{.type = "chord", .text = {}, .key = kAccLockKey, .modifiers = kAccLockModifiers}}};
+  return &lock;
+}
 }
 bool Runtime::beginAdc() {
   adc_oneshot_unit_init_cfg_t unit = {};
@@ -38,10 +42,10 @@ int Runtime::millivolts(int raw) const {
   int mv = 0;
   return raw >= 0 && calibration_ && adc_cali_raw_to_voltage(calibration_, raw, &mv) == ESP_OK ? mv : -1;
 }
-bool Runtime::begin(const Config& cfg, const String& passcode) {
+bool Runtime::begin(const Config& cfg) {
   mutex_ = xSemaphoreCreateMutex();
   if (!mutex_) return false;
-  cfg_ = cfg; passcode_ = passcode;
+  cfg_ = cfg;
   pinMode(ledPin, OUTPUT); digitalWrite(ledPin, LOW);
   if (!beginAdc()) { vSemaphoreDelete(mutex_); mutex_ = nullptr; return false; }
   hidEpoch_ = hidState.epoch;
@@ -85,7 +89,6 @@ bool Runtime::reconnectHid() {
 void Runtime::resetEngines() {
   for (auto& engine : engines_) engine.reset();
   for (auto& r : readings_) r.recognized = kUnknown;
-  acc_.reset();
 }
 void Runtime::logLocked(const String& message) {
   logs_[logCursor_] = {millis(), message}; logCursor_ = (logCursor_ + 1) % 32;
@@ -94,16 +97,19 @@ void Runtime::logLocked(const String& message) {
 void Runtime::log(const String& message) { Guard lock(mutex_); logLocked(message); }
 Config Runtime::config() { Guard lock(mutex_); return cfg_; }
 void Runtime::apply(const Config& cfg) {
-  Guard lock(mutex_); runner_.cancel(); cfg_ = cfg; learning_ = Learning(); resetEngines();
+  Guard lock(mutex_);
+  if (cfg.accThresholdMv != cfg_.accThresholdMv || cfg.accDebounceMs != cfg_.accDebounceMs || cfg.debounceMs != cfg_.debounceMs) {
+    power_.synchronize(accMv_, cfg.accThresholdMv);
+    pendingPowerOn_ = false;
+  }
+  if (!cfg.outputEnabled || !cfg.ble.enabled || cfg.powerOnAction != cfg_.powerOnAction) pendingPowerOn_ = false;
+  runner_.cancel(); cfg_ = cfg; learning_ = Learning(); resetEngines();
   logLocked("設定を適用しました。未押下状態から再開します");
 }
-void Runtime::setFunctionOrder(std::string order) {
+void Runtime::setAssignmentOrder(std::string buttonOrder, std::string functionOrder) {
   Guard lock(mutex_);
-  cfg_.functionOrder = std::move(order);
-}
-void Runtime::setPasscode(const String& passcode) {
-  Guard lock(mutex_); runner_.cancel(); passcode_ = passcode; resetEngines();
-  logLocked(passcode.isEmpty() ? "パスコードを削除しました" : "パスコードを更新しました（内容は非表示）");
+  cfg_.buttonOrder = std::move(buttonOrder);
+  cfg_.functionOrder = std::move(functionOrder);
 }
 void Runtime::setInputMode(bool enabled) {
   Guard lock(mutex_);
@@ -127,40 +133,27 @@ bool Runtime::startStepsLocked(std::vector<Step>&& steps, const char* label, Str
   logLocked(String("送信開始: ") + label);
   return true;
 }
-bool Runtime::actionLocked(const std::string& action, Gesture gesture, bool physical, String& error) {
+bool Runtime::actionLocked(const std::string& action, String& error) {
   if (action == "none") return true;
   if (!canSendLocked(error)) return false;
-  std::vector<Step> steps;
-  if (action == "passcode" && (!physical || gesture != Gesture::Long)) {
-    error = "パスコードは実ボタンの長押し専用です"; return false;
+  const auto* function = powerFunction(cfg_, action);
+  if (!function || function->steps.empty()) {
+    error = "操作の参照先がありません"; return false;
   }
-  if (action == "test_digits") {
-    Step text; text.type = "text"; text.text = "0123456789"; steps.push_back(text);
-  } else if (const auto* function = findAction(cfg_, action)) {
-    for (const auto& step : function->steps) {
-      if (step.type != "passcode") { steps.push_back(step); continue; }
-      if (passcode_.isEmpty()) { error = "パスコードが未登録です"; return false; }
-      if (!passcodeGate_.allow(millis(), gesture)) { error = "パスコードの再送間隔は10秒以上必要です"; return false; }
-      if (cfg_.wakeSpace) steps.push_back(chord(44, 0));
-      Step wait; wait.type = "wait"; wait.ms = cfg_.wakeDelayMs; steps.push_back(wait);
-      Step text; text.type = "text"; text.text = passcode_.c_str(); steps.push_back(std::move(text));
-    }
-  }
-  if (steps.empty()) { error = "操作の参照先がありません"; return false; }
-  return startStepsLocked(std::move(steps), action.c_str(), error);
+  return startStepsLocked(std::vector<Step>(function->steps), action.c_str(), error);
 }
 bool Runtime::test(const std::string& action, String& error) {
   Guard lock(mutex_);
-  if (action != "test_digits" && (!isAction(cfg_, action) || action == "passcode")) {
+  if (!isPowerAction(cfg_, action)) {
     error = "テストできない操作です"; return false;
   }
-  return actionLocked(action, Gesture::Short, false, error);
+  return actionLocked(action, error);
 }
 bool Runtime::testMacro(std::vector<Step>&& steps, String& error) {
   Guard lock(mutex_);
   return canSendLocked(error) && startStepsLocked(std::move(steps), "マクロのテスト", error);
 }
-void Runtime::cancel() { Guard lock(mutex_); runner_.cancel(); resetEngines(); logLocked("操作を停止しました"); }
+void Runtime::cancel() { Guard lock(mutex_); pendingPowerOn_ = false; runner_.cancel(); resetEngines(); logLocked("操作を停止しました"); }
 bool Runtime::startLearning(int channel, String& error) {
   Guard lock(mutex_);
   if (channel < 0 || channel >= kChannels) { error = "入力系統が不正です"; return false; }
@@ -171,6 +164,24 @@ bool Runtime::startLearning(int channel, String& error) {
 }
 void Runtime::stopLearning() {
   Guard lock(mutex_); learning_.active = false; learning_.done = false; resetEngines(); logLocked("学習を中止しました");
+}
+void Runtime::updatePower(uint32_t now, bool canSend) {
+  const auto event = power_.update(now, accMv_, cfg_.accThresholdMv, cfg_.debounceMs, cfg_.accDebounceMs);
+  if (event == PowerEvent::On) {
+    pendingPowerOn_ = cfg_.outputEnabled && cfg_.ble.enabled && cfg_.powerOnAction != "none";
+  } else if (event == PowerEvent::Off) {
+    pendingPowerOn_ = false;
+    if (canSend && cfg_.powerOffAction != "none") {
+      runner_.cancel();
+      String error;
+      if (!actionLocked(cfg_.powerOffAction, error)) logLocked("電源OFFの機能を送信できませんでした: " + error);
+    }
+  }
+  if (!canSend || !pendingPowerOn_ || !PowerDetector::high(accMv_, cfg_.accThresholdMv)) return;
+  const auto* function = powerFunction(cfg_, cfg_.powerOnAction);
+  if (!function || !runner_.canStart(function->steps)) return;
+  String error;
+  if (startStepsLocked(std::vector<Step>(function->steps), "電源ON", error)) pendingPowerOn_ = false;
 }
 void Runtime::tick() {
   // ADC hardware is accessed only by this task, never by the HTTP task.
@@ -183,6 +194,8 @@ void Runtime::tick() {
   Guard lock(mutex_);
   const uint32_t now = millis();
   ++samples_; sampled_ = true; sampleAt_ = acquiredAt; accMv_ = accMv;
+  // A saturated reading has no usable voltage for the live monitor.
+  powerMv_ = raw[kChannels] < 4090 ? accMv : -1;
   const bool ready = cfg_.ble.enabled && hidReady(); const uint32_t epoch = hidState.epoch;
   if (ready != ready_ || epoch != hidEpoch_) {
     runner_.cancel(); resetEngines(); hidEpoch_ = epoch; ready_ = ready;
@@ -190,6 +203,7 @@ void Runtime::tick() {
   }
   if (int result = runner_.tick(now)) logLocked(result > 0 ? "送信手順が完了しました（接続先の端末の結果は未確認）" : "BLE送信失敗。操作を中止しました");
   const bool canSend = ready && cfg_.outputEnabled && !inputModePaused_ && !learning_.active;
+  updatePower(now, canSend);
   bool pressed = false;
   for (int i = 0; i < kChannels; ++i) {
     auto& r = readings_[i]; const auto& ch = cfg_.channels[i];
@@ -224,7 +238,7 @@ void Runtime::tick() {
     if (canSend) {
       engines_[i].update(now, r.recognized, cfg_, [&](int b, Gesture g, const std::string& action) {
         String error;
-        if (!actionLocked(action, g, true, error) && g != Gesture::Repeat)
+        if (!actionLocked(action, error) && g != Gesture::Repeat)
           logLocked(String(cfg_.buttons[b].name.c_str()) + ": " + error);
       });
     } else engines_[i].reset();
@@ -233,6 +247,7 @@ void Runtime::tick() {
     auto& sample = history_[historyNext_];
     sample.at = acquiredAt;
     for (int i = 0; i < kChannels; ++i) sample.mv[i] = readings_[i].filteredMv;
+    sample.mv[kChannels] = powerMv_;
     historyNext_ = (historyNext_ + 1) % kHistorySize;
     if (historyCount_ < kHistorySize) ++historyCount_;
   }
@@ -243,12 +258,6 @@ void Runtime::tick() {
       l.error = "値が安定していません。ボタンを押し続けて再測定してください";
     logLocked(l.error.isEmpty() ? "学習完了。提案値はWeb画面で確認・適用してください" : l.error);
   }
-  if (cfg_.accEnabled && canSend && accMv_ >= 0) {
-    if (acc_.update(now, accMv_, cfg_.accThresholdMv, cfg_.accDebounceMs)) {
-      runner_.cancel(); String error;
-      if (!actionLocked("lock", Gesture::Short, false, error)) logLocked("ACCロック送信失敗: " + error);
-    }
-  } else acc_.reset();
   digitalWrite(ledPin, pressed || learning_.active || runner_.busy() ? HIGH : LOW);
 }
 void Runtime::status(JsonObject o, bool includeLogs) {
@@ -280,7 +289,6 @@ void Runtime::status(JsonObject o, bool includeLogs) {
   ble["advertising"] = advertising;
   if (advertising) ble["advertisingIntervalMs"] = hidState.advertisingIntervalUnits * 0.625;
   if (bonds >= 0) ble["bonds"] = bonds; else ble["bonds"] = nullptr;
-  o["passcodeSet"] = !passcode_.isEmpty();
   if (accMv_ >= 0) o["accMv"] = accMv_; else o["accMv"] = nullptr;
   auto l = o["learning"].to<JsonObject>();
   l["active"] = learning_.active; l["done"] = learning_.done; l["channel"] = learning_.channel;
@@ -300,6 +308,7 @@ void Runtime::status(JsonObject o, bool includeLogs) {
 void Runtime::writeReadingsLocked(JsonObject o) {
   o["samples"] = samples_; o["inputModePaused"] = inputModePaused_;
   if (sampled_) o["sampleAtMs"] = sampleAt_; else o["sampleAtMs"] = nullptr;
+  if (powerMv_ >= 0) o["powerMv"] = powerMv_; else o["powerMv"] = nullptr;
   auto rs = o["readings"].to<JsonArray>();
   for (int i = 0; i < kChannels; ++i) {
     const auto& r = readings_[i]; const auto& ch = cfg_.channels[i];

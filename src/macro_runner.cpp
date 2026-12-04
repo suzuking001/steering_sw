@@ -11,12 +11,16 @@ bool sendChord(const Step& step, bool pressed) {
   return pressed || !step.globe || sendMedia(0);
 }
 }
-bool MacroRunner::start(std::vector<Step> steps) {
+bool MacroRunner::canStart(const std::vector<Step>& steps) const {
   if (busy() || steps.empty() || !hidReady()) return false;
   for (const auto& step : steps) {
     if (needsKeyboard(step) && !hidKeyboardReady()) return false;
     if ((step.type == "media" || step.globe) && !hidMediaReady()) return false;
   }
+  return true;
+}
+bool MacroRunner::start(std::vector<Step> steps) {
+  if (!canStart(steps)) return false;
   steps_ = std::move(steps); index_ = textIndex_ = 0; phase_ = 0; return true;
 }
 void MacroRunner::cancel() {

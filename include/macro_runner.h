@@ -14,6 +14,7 @@ class MacroRunner {
   uint32_t changedAt_ = 0;
  public:
   bool busy() const { return !steps_.empty(); }
+  bool canStart(const std::vector<Step>& steps) const;
   bool start(std::vector<Step> steps);
   void cancel();
   int tick(uint32_t now);

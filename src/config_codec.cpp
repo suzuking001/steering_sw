@@ -2,14 +2,28 @@
 #include <cstring>
 namespace sw {
 namespace {
+constexpr FunctionPreset retiredFunctions[] = {
+  {"mute", "消音", 0xE2},
+  {"home", "ホーム", 0, 11, false, 8},
+  {"switch_app", "アプリ切り替え", 0, 43, false, 8},
+  {"siri_key", "Siriを起動", 0, kKeyS, true},
+  {"globe", "地球儀（🌐）", 0, 0, true},
+  {"eisu", "英数", 0, kKeyEisu},
+};
+constexpr FunctionPreset retiredMacros[] = {
+  {"maps", "Googleマップ起動", 0, 30, false, 7},
+  {"youtube", "YouTube起動", 0, 31, false, 7},
+  {"siri", "Siri", 0, 32, false, 7},
+  {"lock", "画面ロック", 0, kAccLockKey, false, kAccLockModifiers},
+  {"app_list", "アプリ一覧", 0, 34, false, 7},
+};
 Step defaultStep(const FunctionPreset& preset) {
   Step step;
   if (preset.usage) { step.type = "media"; step.usage = preset.usage; }
-  else if (preset.key || preset.globe) {
-    step.type = "chord"; step.key = preset.key; step.modifiers = preset.globe ? 0 : 8;
+  else {
+    step.type = "chord"; step.key = preset.key; step.modifiers = preset.modifiers;
     step.globe = preset.globe;
   }
-  else step.type = "passcode";
   return step;
 }
 void addMissingFunctions(Config& config) {
@@ -22,9 +36,55 @@ bool isDefaultFunction(const Macro& function, const FunctionPreset& preset) {
   if (function.name != preset.name || function.steps.size() != 1) return false;
   const auto& step = function.steps.front();
   if (preset.usage) return step.type == "media" && step.usage == preset.usage;
-  if (preset.key || preset.globe)
-    return step.type == "chord" && step.key == preset.key && step.modifiers == (preset.globe ? 0 : 8) && step.globe == preset.globe;
-  return step.type == "passcode";
+  return step.type == "chord" && step.key == preset.key && step.modifiers == preset.modifiers && step.globe == preset.globe;
+}
+void replaceAction(Config& config, std::string_view oldAction, const std::string& replacement) {
+  for (auto& button : config.buttons) {
+    for (auto* action : {&button.shortAction, &button.doubleAction, &button.longAction}) {
+      if (*action == oldAction) *action = replacement;
+    }
+  }
+  if (config.powerOnAction == oldAction) config.powerOnAction = replacement;
+  if (config.powerOffAction == oldAction) config.powerOffAction = replacement;
+  auto& order = config.functionOrder;
+  for (size_t start = 0; start < order.size();) {
+    const auto end = order.find(',', start);
+    const auto length = end == std::string::npos ? order.size() - start : end - start;
+    if (std::string_view(order).substr(start, length) == oldAction) {
+      order.replace(start, length, replacement);
+      start += replacement.size() + 1;
+    } else start += length + 1;
+  }
+}
+void migratePresets(Config& config) {
+  for (const auto& preset : retiredMacros) {
+    auto& macros = config.macros;
+    const auto item = std::find_if(macros.begin(), macros.end(), [&](const Macro& m) { return m.id == preset.id; });
+    const std::string macroAction = std::string("macro:") + preset.id;
+    if (item != macros.end() && !isDefaultFunction(*item, preset)) {
+      replaceAction(config, preset.id, macroAction);
+    } else {
+      if (item != macros.end()) macros.erase(item);
+      replaceAction(config, preset.id, "none");
+      replaceAction(config, macroAction, "none");
+    }
+  }
+  for (const auto& preset : retiredFunctions) {
+    auto& functions = config.functions;
+    const auto item = std::find_if(functions.begin(), functions.end(), [&](const Macro& m) { return m.id == preset.id; });
+    std::string replacement = "none";
+    if (item != functions.end()) {
+      if (!isDefaultFunction(*item, preset)) {
+        for (unsigned suffix = 1; findMacro(config.macros, item->id); ++suffix)
+          item->id = std::string("legacy_") + preset.id + std::to_string(suffix);
+        replacement = "macro:" + item->id;
+        config.macros.push_back(std::move(*item));
+      }
+      functions.erase(item);
+    }
+    replaceAction(config, preset.id, replacement);
+  }
+  replaceAction(config, "passcode", "none");
 }
 void writeMacro(const Macro& macro, JsonArray array) {
   auto item = array.add<JsonObject>(); item["id"] = macro.id; item["name"] = macro.name;
@@ -58,30 +118,20 @@ Config defaults() {
     Button b; b.id = id; b.name = name; b.channel = ch; b.center = voltage(ohms); b.tolerance = 120;
     b.shortAction = tap; b.doubleAction = dbl; b.longAction = hold; c.buttons.push_back(b);
   };
-  add("call", "通話", 0, 57.6, "switch_app");
-  add("phone_on", "電話ON", 0, 243.3, "none", "none", "passcode");
-  add("phone_off", "電話OFF", 0, 753, "lock");
+  add("call", "通話", 0, 57.6, "none");
+  add("phone_on", "電話ON", 0, 243.3, "none");
+  add("phone_off", "電話OFF", 0, 753, "none");
   add("mute", "MUTE", 1, 57.5, "play_pause");
   add("plus", "＋", 1, 132.7, "volume_up");
   add("minus", "－", 1, 242.7, "volume_down");
-  add("mode", "MODE", 1, 423.4, "home", "app_list", "siri");
-  add("next", "＞", 1, 754, "next", "none", "maps");
-  add("previous", "＜", 1, 1573, "previous", "none", "youtube");
-  // These five named macros are editable presets. Built-in actions expand them.
-  const char* ids[] = {"maps", "youtube", "siri", "lock", "app_list"};
-  const char* names[] = {"Googleマップ起動", "YouTube起動", "Siri", "画面ロック", "アプリ一覧"};
-  for (int i = 0; i < 5; ++i) {
-    Macro m; m.id = ids[i]; m.name = names[i];
-    Step s; s.type = "chord"; s.key = 30 + i; s.modifiers = 7; m.steps.push_back(s); c.macros.push_back(m);
-  }
+  add("mode", "MODE", 1, 423.4, "none");
+  add("next", "＞", 1, 754, "next");
+  add("previous", "＜", 1, 1573, "previous");
   return c;
 }
 void resetFunctionPresets(Config& config) {
   auto initial = defaults();
   config.functions = std::move(initial.functions);
-  for (auto& macro : config.macros) {
-    if (const auto* preset = findMacro(initial.macros, macro.id)) macro = *preset;
-  }
 }
 void toJson(const Config& c, JsonObject o, bool includeDefaults) {
   o["version"] = c.version; o["name"] = c.name; o["ssid"] = c.ssid; o["outputEnabled"] = c.outputEnabled;
@@ -109,6 +159,7 @@ void toJson(const Config& c, JsonObject o, bool includeDefaults) {
     if (functions.isNull()) functions = o["functions"].to<JsonArray>();
     writeMacro(*function, functions);
   }
+  if (includeDefaults || !c.buttonOrder.empty()) o["buttonOrder"] = c.buttonOrder;
   if (includeDefaults || !c.functionOrder.empty()) o["functionOrder"] = c.functionOrder;
   auto t = o["timing"].to<JsonObject>();
   t["debounceMs"] = c.debounceMs; t["longMs"] = c.longMs; t["doubleMs"] = c.doubleMs;
@@ -116,6 +167,8 @@ void toJson(const Config& c, JsonObject o, bool includeDefaults) {
   t["wakeSpace"] = c.wakeSpace;
   auto acc = o["acc"].to<JsonObject>();
   acc["enabled"] = c.accEnabled; acc["thresholdMv"] = c.accThresholdMv; acc["debounceMs"] = c.accDebounceMs;
+  auto power = o["powerActions"].to<JsonObject>();
+  power["on"] = c.powerOnAction; power["off"] = c.powerOffAction;
 }
 namespace {
 bool str(JsonVariantConst v, std::string& out, size_t max = 128) {
@@ -164,11 +217,13 @@ bool readMacroSteps(JsonArrayConst in, std::vector<Step>& steps) {
   }
   return true;
 }
-static bool readMacros(JsonArrayConst in, std::vector<Macro>& macros, size_t limit) {
-  if (in.isNull() || in.size() > limit) return false;
+static bool readMacros(JsonArrayConst in, std::vector<Macro>& macros, size_t limit, bool presets = false) {
+  if (in.isNull() || in.size() > limit + presets) return false;
   for (auto value : in) {
     Macro macro;
-    if (!str(value["id"], macro.id, 24) || !str(value["name"], macro.name, 96) ||
+    if (!str(value["id"], macro.id, 24)) return false;
+    if (presets && macro.id == "passcode") continue;
+    if (!str(value["name"], macro.name, 96) ||
         !readMacroSteps(value["steps"].as<JsonArrayConst>(), macro.steps)) return false;
     macros.push_back(std::move(macro));
   }
@@ -179,6 +234,7 @@ bool fromJson(JsonVariantConst in, Config& result, std::string& error) {
   auto fail = [&]() { error = "設定JSONの必須項目または型が不正です"; return false; };
   if (!in.is<JsonObjectConst>() || !integer(in["version"], c.version) || !str(in["name"], c.name, 96) ||
       !str(in["ssid"], c.ssid, 32) || !boolean(in["outputEnabled"], c.outputEnabled)) return fail();
+  const bool legacy = c.version == 1;
   // Migrate the old preset label while preserving user-defined names.
   if (c.name == "クロスビー / 汎用") c.name = Config{}.name;
   const auto ble = in["ble"].as<JsonVariantConst>();
@@ -193,7 +249,7 @@ bool fromJson(JsonVariantConst in, Config& result, std::string& error) {
         !number(a["idleTolerance"], ch.idleTolerance) || !number(a["hysteresis"], ch.hysteresis)) return fail();
   }
   if (!in["buttons"].is<JsonArrayConst>() || in["buttons"].size() > kMaxButtons ||
-      !readMacros(in["macros"].as<JsonArrayConst>(), c.macros, 16)) return fail();
+      !readMacros(in["macros"].as<JsonArrayConst>(), c.macros, legacy ? 16 : kMaxMacros)) return fail();
   for (auto a : in["buttons"].as<JsonArrayConst>()) {
     Button b;
     if (!str(a["id"], b.id, 24) || !str(a["name"], b.name, 96) || !integer(a["channel"], b.channel) ||
@@ -202,23 +258,31 @@ bool fromJson(JsonVariantConst in, Config& result, std::string& error) {
     c.buttons.push_back(b);
   }
   const auto functions = in["functions"];
-  if (!functions.isUnbound() && !readMacros(functions.as<JsonArrayConst>(), c.functions, std::size(kFunctionPresets))) return fail();
-  addMissingFunctions(c);
+  const auto functionLimit = std::size(kFunctionPresets) + (legacy ? std::size(retiredFunctions) : 0);
+  if (!functions.isUnbound() && !readMacros(functions.as<JsonArrayConst>(), c.functions, functionLimit, legacy)) return fail();
   auto t = in["timing"];
   if (!duration(t["debounceMs"], c.debounceMs) || !duration(t["longMs"], c.longMs) || !duration(t["doubleMs"], c.doubleMs) ||
       !duration(t["repeatDelayMs"], c.repeatDelayMs) || !duration(t["repeatMs"], c.repeatMs) ||
       !duration(t["wakeDelayMs"], c.wakeDelayMs) || !boolean(t["wakeSpace"], c.wakeSpace)) return fail();
   auto acc = in["acc"];
   if (!boolean(acc["enabled"], c.accEnabled) || !integer(acc["thresholdMv"], c.accThresholdMv) || !duration(acc["debounceMs"], c.accDebounceMs)) return fail();
+  const auto power = in["powerActions"];
+  const auto powerOff = power["off"];
+  if (!power.isUnbound() && (!power.is<JsonObjectConst>() || !str(power["on"], c.powerOnAction, 32) ||
+                            (!powerOff.isUnbound() && !str(powerOff, c.powerOffAction, 32)))) return fail();
+  const auto buttonOrder = in["buttonOrder"], functionOrder = in["functionOrder"];
+  if ((!buttonOrder.isUnbound() && !str(buttonOrder, c.buttonOrder, 1024)) ||
+      (!functionOrder.isUnbound() && !str(functionOrder, c.functionOrder, 1024))) return fail();
+  if (legacy) {
+    migratePresets(c);
+    c.version = kVersion;
+  }
+  addMissingFunctions(c);
+  if (powerOff.isUnbound() && c.accEnabled) {
+    c.powerOffAction = findMacro(c.macros, "lock") ? "macro:lock" : kPowerLockAction;
+  }
   auto msg = validate(c);
   if (!msg.empty()) { error = msg.c_str(); return false; }
-  const auto order = in["functionOrder"];
-  if (!order.isUnbound() && !str(order, c.functionOrder, 31 * (std::size(kFunctionPresets) + 16))) return fail();
-  // Named actions must always have a valid, editable macro behind them.
-  for (const char* id : {"maps", "youtube", "siri", "lock", "app_list"}) {
-    bool found = false; for (const auto& m : c.macros) if (m.id == id) found = true;
-    if (!found) { error = std::string("標準ショートカット用マクロを残してください: ") + id; return false; }
-  }
   result = std::move(c); return true;
 }
 bool patchConfig(JsonObjectConst changes, const Config& current, Config& result, std::string& error) {
@@ -236,6 +300,10 @@ bool patchConfig(JsonObjectConst changes, const Config& current, Config& result,
       return false;
     }
     settings[key].set(change.value());
+  }
+  const auto legacyEnabled = changes["acc"]["enabled"];
+  if (changes["powerActions"].isUnbound() && legacyEnabled.is<bool>() && legacyEnabled.as<bool>() != current.accEnabled) {
+    settings["powerActions"].as<JsonObject>().remove("off");
   }
   if (merged.overflowed()) {
     error = "設定を展開できません";

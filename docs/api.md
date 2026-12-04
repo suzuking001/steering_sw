@@ -17,19 +17,21 @@ APIは同一機器の `/api/` 以下でJSONを使用します。設定用Wi-Fi�
 | PUT | `/api/config` | 設定JSONを検証・保存・適用 |
 | PATCH | `/api/config` | 指定した設定項目を置き換え、全体を検証して保存・適用 |
 | POST | `/api/validate` | 設定JSONを検証・正規化。保存しない |
-| GET | `/api/defaults` | 現在のSSIDを維持した参考プリセット。保存しない |
+| GET | `/api/defaults` | 先頭の登録済みSSIDを含む参考プリセット。保存しない |
 | POST | `/api/functions/defaults` | 標準機能の名前と送信手順を初期値に戻して保存し、公開設定JSONを返す。自作機能やボタン割当は維持 |
 | GET | `/api/backup` | 公開設定JSONをダウンロード |
 | POST | `/api/restore` | `/api/config` の保存と同じ動作 |
 | POST | `/api/learn/start` | `{"channel":0}`。系統0または1を測定 |
 | POST | `/api/learn/stop` | 学習中止 |
-| POST | `/api/test` | `{"action":"macro:maps"}` で保存済み操作をテスト。`{"steps":[{"type":"chord","key":32,"modifiers":7}]}` で編集中のステップを検証して一時実行。設定は保存しない。`{"action":"test_digits"}` で固定の `0123456789` を送信 |
+| POST | `/api/test` | `{"action":"macro:maps"}` で保存済み操作をテスト。`{"steps":[{"type":"chord","key":32,"modifiers":7}]}` で編集中のステップを検証して一時実行。設定は保存しない |
 | PUT | `/api/ble/input-mode` | `{"enabled":true}` でキー送信を一時停止、falseで再開。設定は保存しない |
 | POST | `/api/stop` | 実行中マクロを中止し、入力の再待機。送信の有効設定自体は維持 |
-| PUT | `/api/passcode` | 旧版との互換用。`{"passcode":"数字列"}`。空文字で削除 |
-| PUT | `/api/wifi` | `{"ssid":"SSID","password":"Wi-Fiパスワード"}`。同じSSIDではpassword省略で登録済みの値を維持。空文字は明示的なパスワードなし、空SSIDは設定用APのみ |
-| POST | `/api/wifi/reconnect` | 保存済みの接続先で再接続を開始 |
-| POST | `/api/reset` | `{"confirm":"RESET"}`。入力・Wi-Fi・パスコードを初期化 |
+| PUT | `/api/wifi` | `{"ssid":"SSID","password":"Wi-Fiパスワード"}`。新しいSSIDを末尾に追加し、登録済みのSSIDはその場で更新。最大8件。既存SSIDではpassword省略で登録済みの値を維持。空のpasswordはパスワードなし。空のSSIDは全件削除 |
+| DELETE | `/api/wifi` | `{"ssid":"SSID"}`。指定した接続先を削除 |
+| POST | `/api/wifi/reconnect` | 登録順に接続を試す |
+| POST | `/api/wifi/scan` | 周囲の2.4GHz Wi-Fiを非同期で検索。検索中の呼び出しは同じ検索を共有し、任意の `?id=検索ID`（32バイト以内）が前回と同じ場合は結果を保持 |
+| GET | `/api/wifi/scan` | 検索状態と見つかったSSIDを取得 |
+| POST | `/api/reset` | `{"confirm":"RESET"}`。入力・Wi-Fi設定を初期化 |
 | POST | `/api/ble/forget` | ペアリング情報を削除して再起動 |
 | POST | `/api/ble/reconnect` | 現在の接続を切り、ペアリングを保持したまま接続を再受付 |
 | POST | `/api/reboot` | 本体再起動 |
@@ -40,9 +42,13 @@ APIは同一機器の `/api/` 以下でJSONを使用します。設定用Wi-Fi�
 
 更新の確認・実行中、`/api/status` は進捗とWi-Fi接続状態のみを返します。この間はBluetoothと各種設定の更新を一時停止します。
 
+通常時の `/api/status` と `PUT`・`DELETE /api/wifi` の成功応答には、登録順の `wifiProfiles`（各要素は `ssid`、`passwordSet`）が含まれます。状態の `wifiAttemptSsid` は接続を試したSSID、`wifiConnectedSsid` は接続中のSSIDです。互換用の `wifiSavedSsid` と `wifiPasswordSet` は、一覧の先頭の接続先を表します。
+
 `/api/readings` は `uptimeMs`、測定時刻 `sampleAtMs`、計測回数 `samples`、`inputModePaused`、`readings`、`history` を返します。時刻は本体起動からの32ビットのミリ秒です。`sampleAtMs` は初回測定前は `null` です。`readings` の `raw`、`adc`、`mv`、`ohm` は取得または換算できないとき `null` になります。`ohmState` は `ok`、`waiting`、`adc_error`、`adc_saturated`、`voltage_unavailable`、`supply_limit` のいずれかです。`adc` は5サンプルの中央値で、`mv` は同じADC値の校正電圧です。`/api/status` にも同じ最新測定値が入ります。
 
-どちらのAPIでも `after` を指定すると、`history` に `[時刻, KEY1のmV, KEY2のmV]` が古い順に入ります。本体は約25ms間隔の直近96点を保持し、取得できない電圧は `null` です。設定画面でモニターが画面外にある間も `/api/status` で履歴を取得します。ブラウザーがバックグラウンドにある間は通信を止め、復帰時に本体に残っている履歴を取得します。更新の確認・実行中は `/api/readings` が409を返します。
+両方のAPIにGPIO34端子上の校正電圧 `powerMv`（mV）が入ります。未測定、読み取りや校正の失敗、ADC上限の場合は `null` です。
+
+どちらのAPIでも `after` を指定すると、`history` に `[時刻, KEY1のmV, KEY2のmV, GPIO34のmV]` が古い順に入ります。本体は約25ms間隔の直近96点を保持し、取得できない電圧は `null` です。設定画面でモニターが画面外にある間も `/api/status` で履歴を取得します。ブラウザーがバックグラウンドにある間は通信を止め、復帰時に本体に残っている履歴を取得します。更新の確認・実行中は `/api/readings` が409を返します。
 
 通常時の `/api/status` の `ble` に、設定名と有効状態、接続受付 `advertising`、暗号化 `encrypted`、`keyboardReady`、`mediaReady`、保存済みペアリング件数 `bonds` が含まれます。`bleReady` は暗号化済みの接続で少なくとも一方のキー通知を送れる状態です。操作の開始には、その操作で使うすべてのキー通知が必要です。
 
@@ -52,32 +58,36 @@ APIは同一機器の `/api/` 以下でJSONを使用します。設定用Wi-Fi�
 
 設定保存・復元APIからSSIDを変更することはできません。現在のSSIDを使用し、接続先は `/api/wifi` で変更します。`PATCH /api/config` は `version` と `ssid` を除く設定JSONの最上位項目を受け付けます。各項目を指定された値で置き換えるため、配列やオブジェクトは項目全体を送ります。WebのJSON読み込みは現在のSSIDを維持し、出力をOFFにした状態で検証してから編集画面へ反映します。バックアップ欄の「読み込んだ設定を適用」で本体に保存します。
 
-## 設定JSON（version 1）
+## 設定JSON（version 2）
 
 公開設定は `/api/config` かバックアップで取得できます。すべての必須フィールドを含むJSON全体を更新します。公開JSONには次を含みます。
 
-- `version`: 1。
+- `version`: 2。バージョン1の設定は読み込み時に移行する。
 - `name`: 設定名。UTF-8で96バイトまで。
-- `ssid`: 現在のWi-Fi SSID。32バイトまで。秘密情報は含まない。
+- `ssid`: 互換用の先頭の登録済みSSID。32バイトまで。接続先の一覧とパスワードは本体内に別途保存。
 - `outputEnabled`: 通常のキー送信を有効にする真偽値。初期値false。
 - `ble`: 端末に表示する `name`（UTF-8で29バイトまで）と `enabled`。旧設定の読み込み時は初期値の `Steering Switch` と `true` を使用します。既存の本体へ旧バックアップを読み込む場合は現在のBluetooth設定を引き継ぎます。
 - `channels`: 2要素。各要素は `name`, `mode` (`mv` / `adc` / `ohm`), `pullup` (Ω), `supplyMv` (mV), `idleCenter`, `idleTolerance`, `hysteresis`。
 - `buttons`: 最大32要素、各系統16まで。各要素は `id`, `name`, `channel` (0 / 1), `center`, `tolerance`, `shortAction`, `doubleAction`, `longAction`。
-- `macros`: 最大16要素。各要素は `id`, `name`, `steps`（1〜32要素）。標準の `maps`, `youtube`, `siri`, `lock`, `app_list` は残す必要がある。ステップ内容は編集可能。
-- `functions`: 音量や再生など、設定上は別に保持する標準機能11件。要素の形式は `macros` と同じで、`id` は固定。設定の読み込み時に欠けている機能は初期値を補い、バックアップにはここで変更した機能だけを含める。旧バックアップでこの項目がない場合は11件とも初期値を使う。
+- `macros`: 自作機能は最大22件。各要素は `id`, `name`, `steps`（1〜32要素）。
+- `functions`: 音量＋、音量－、再生／一時停止、次の曲、前の曲の5件。要素の形式は `macros` と同じで、`id` は固定。設定の読み込み時に欠けている機能は初期値を補い、バックアップにはここで変更した機能だけを含める。
+- `buttonOrder`: ボタン一覧の表示順。ボタンIDをカンマで区切った文字列。電源ON・OFFのIDは `power:on` と `power:off`。省略または空の場合は初期順で表示し、新しい項目は末尾に追加する。
 - `functionOrder`: 機能一覧の表示順。操作IDをカンマで区切った文字列。省略または空の場合は初期順で表示。削除済みの機能IDは表示せず、新しい機能は末尾に追加する。
 - `timing`: `debounceMs`, `longMs`, `doubleMs`, `repeatDelayMs`, `repeatMs`, `wakeDelayMs`, `wakeSpace`。
-- `acc`: `enabled`, `thresholdMv`, `debounceMs`。
+- `acc`: D34端子のOFFしきい値 `thresholdMv`（mV）と安定判定時間 `debounceMs`（ms）。`enabled` は旧設定との互換用。
+- `powerActions`: 削除できない電源ON・電源OFFの機能IDを `on` と `off` で指定。初期値は両方 `none`。旧設定で `powerActions` がない場合は、`acc.enabled` が `true` なら従来の画面ロックを `off` に引き継ぐ。
 
 数値と真偽値はJSONの数値型・真偽値型を使用します。数値を文字列にしないでください。IDは英数字・`_`・`-` の1〜24文字。設定JSONは最大24KBです。未知の秘密情報フィールドは読み込まず、正規化した公開フィールドだけを保存します。
+
+旧設定で編集済みの廃止プリセットは自作機能に移行し、ボタン割当と表示順を引き継ぎます。初期内容のままの廃止プリセットとパスコード送信のボタン割当は「未割り当て」になります。
 
 判定は閉区間 `center ± tolerance` です。同じ系統のボタン同士、および未押下範囲との重複を拒否します。ヒステリシスは現在のボタンを未割り当ての隙間へ保持するために使用し、他の明示的なボタン／未押下範囲を優先します。Ω判定で測定不能の場合は操作を中止し、安定した未押下を再確認するまで入力を受け付けません。
 
 ## 操作とマクロ
 
-操作IDは `none`, `volume_up`, `volume_down`, `play_pause`, `mute`, `next`, `previous`, `home`, `switch_app`, `maps`, `youtube`, `siri`, `siri_key`, `globe`, `lock`, `app_list`, `passcode`, `macro:登録ID`。
+操作IDは `none`, `volume_up`, `volume_down`, `play_pause`, `next`, `previous`, `macro:登録ID`。
 
-`maps`, `youtube`, `siri`, `lock`, `app_list` は `macros` 内の同名の標準機能を実行します。`macro:登録ID` も `macros` を参照します。残りの標準操作は `functions` 内の同名の機能を実行します。`passcode` は実ボタンの長押し専用で、この機能の `steps` に限り `{"type":"passcode"}` で本体の登録済みパスコードを参照できます。画面内のテストは固定のサンプル数字を使います。音量の機能を短押しへ割り当てる場合、編集後も連続操作が有効で、ダブルクリックと長押しは `none` にします。
+`macro:登録ID` は `macros` を参照します。音量・再生などの標準操作は `functions` 内の同名の機能を実行します。音量の機能を短押しへ割り当てる場合、編集後も連続操作が有効で、ダブルクリックと長押しは `none` にします。電源割当では `power_lock` も使えます。これはControl＋Option＋Shift＋4を送信し、`/api/test` で試せます。旧版で画面ロックの内容を編集していた場合は、電源OFFへ `macro:lock` を引き継ぎます。
 
 ```json
 {
@@ -92,9 +102,9 @@ APIは同一機器の `/api/` 以下でJSONを使用します。設定用Wi-Fi�
 }
 ```
 
-通常キーはUSB HID Usage ID（10進数4〜115）、修飾キーは8bitビットマスクです。左Control=1、Shift=2、Alt=4、GUI=8、右側はそれぞれ16、32、64、128です。`chord` で `"globe":true` を指定すると地球儀を同時に押します。修飾キーだけを送るときは `key` を0にして、`modifiers` に1以上を指定するか地球儀を有効にします。
+キーはUSB HID Usage ID（10進数4〜115と英数の145）、修飾キーは8bitビットマスクです。左Control=1、Shift=2、Alt=4、GUI=8、右側はそれぞれ16、32、64、128です。`chord` で `"globe":true` を指定すると地球儀を同時に押します。修飾キーだけを送るときは `key` を0にして、`modifiers` に1以上を指定するか地球儀を有効にします。
 
-メディアUsage IDは音量＋=233、音量－=234、消音=226、再生／一時停止=205、次=181、前=182、停止=183です。`siri_key` の初期値は地球儀＋S、`globe` の初期値は地球儀単独です。旧設定のメディアキー207と669は、読み込み時にそれぞれこのキー入力へ変換します。文字列は1〜128文字の印字可能ASCIIです。US配列のHIDキーへ変換するため、記号は接続先の配列・入力モードの影響を受けます。
+メディアUsage IDは音量＋=233、音量－=234、消音=226、再生／一時停止=205、次=181、前=182、停止=183です。旧設定のメディアキー207と669は、読み込み時にそれぞれ地球儀＋Sと地球儀単独に変換します。文字列は1〜128文字の印字可能ASCIIです。US配列のHIDキーへ変換するため、記号は接続先の配列・入力モードの影響を受けます。
 
 1キーにつき30ms押下し、解放後に30ms空けます。待機は1ステップ10000ms以内、合計は概算30秒以内です。同時に実行できる操作は1つで、実行中に来た追加操作をキューに残しません。BLE通知失敗・切断時は中止し、再接続時に再送しません。
 
@@ -102,9 +112,9 @@ APIは同一機器の `/api/` 以下でJSONを使用します。設定用Wi-Fi�
 
 開始後400msを準備時間とし、続く2秒間を5ms周期で測定します。100サンプル未満、測定不能サンプルの混入、大きな変動はエラーにします。中心は平均、許容幅は中心から最大偏差＋余裕です。電圧とADCの余裕は10、Ωの余裕は2Ωまたは中心値の3%の大きい方です。
 
-このAPIの結果は `/api/status` の `learning` に出力します。Webの学習画面は `readings` の現在値を使います。判定単位が `mv` の系統では電圧を中心値に登録し、`adc` または `ohm` では対応する判定値を使います。「現在値を設定する」で取り込んだ値を表示し、「適用して保存」を押すとカードの内容を保存します。学習画面を開いている間はキー送信を一時停止します。
+このAPIの結果は `/api/status` の `learning` に出力します。Webの学習画面は `readings` の現在値を使います。判定単位が `mv` の系統では電圧を中心値に登録し、`adc` または `ohm` では対応する判定値を使います。「現在値を設定する」で取り込んだ値を表示し、「適用して保存」を押すと編集中のボタンの設定を保存します。学習画面を開いている間はキー送信を一時停止します。
 
-「本体設定」の未押下の中心値も、対象系統の `readings` の現在値から取り込みます。「現在値を設定する」を押すと入力欄が更新され、「入力設定を保存」で本体へ反映されます。判定単位を変更したときは、対象の未押下値とボタンの判定値を同時に保存します。
+「本体設定」の未押下の中心値も、対象系統の `readings` の現在値から取り込みます。各グラフ下の「入力の詳細設定」で「現在値を設定する」を押すと入力欄が更新され、その系統の入力設定を保存すると本体へ反映されます。判定単位を変更したときは、対象の未押下値とボタンの判定値を同時に保存します。電源電圧グラフ下の設定は `acc` に保存されます。
 
 ## 設定用Wi-Fiへのかんたん接続
 
@@ -119,6 +129,10 @@ APIは同一機器の `/api/` 以下でJSONを使用します。設定用Wi-Fi�
 入力タスク・Web・学習は継続します。解除後は安定した未押下状態を確認してから、新しい操作を受け付けます。モードはRAM上のみで、再起動すると解除されます。
 
 ## Wi-Fiの保存・接続状態
+
+`GET /api/wifi/scan` は `state` に `idle`、`scanning`、`ready` のいずれかを返します。`ready` のとき `networks` に `ssid`、`rssi`（dBm）、`open`（パスワードなしなら `true`）を含む候補を電波が強い順に最大20件返します。同じSSIDは1件にまとめます。検索に失敗した場合は503を返します。
+
+Web画面では「SSIDを選ぶ」を開いたときに検索します。検索中は通常の状態取得を休止し、短い通信断から復帰すると同じ検索の結果を取得し直します。候補を選んで接続先を変えた場合は入力済みパスワードを空にします。
 
 Wi-Fi設定のPUTが成功した時点では「保存済み」であり、ルーターへの接続成功はまだ保証しません。`GET /api/status` には次を含みます。パスワード本文は含みません。
 

@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id);
 const clone = obj => JSON.parse(JSON.stringify(obj));
 let config, saved, csrf = '', dirty = false, currentStatus, activeTab = 'buttons';
-let histories = [[], []], learningButton = null, polling = false, lastReadingAt = -Infinity;
+let histories = [[], [], []], learningButton = null, polling = false, lastReadingAt = -Infinity;
 let capturedReading = null, applyingCapture = false, previewingConfig = false;
 let pollTimer, readingTimer, liveMonitorVisible = !('IntersectionObserver' in window);
 let lastStatusAt = -Infinity, pollStartedAt = 0, samplingPaused = false;
@@ -12,8 +12,12 @@ const statusTimeoutMs = 3000;
 const chartWindowMs = 30000;
 let renderedLogs = '';
 let saving = false;
+let buttonDraft = null;
 let macroDraft = null, macroDeleting = false, macroGroup = 'macros';
+let macroCopySource = null;
 let wifiDirty = false, wifiSaving = false;
+let wifiProfiles = [], wifiEditSsid = '';
+let wifiPickerScan = null, wifiScanSequence = 0;
 let firmwareRequest = false, firmwareTarget = '';
 let testPending = false;
 const isTouchEditor = navigator.maxTouchPoints > 0;
@@ -26,14 +30,17 @@ const fieldKeyboard = $('field-keyboard');
 const fieldKeyboardHome = fieldKeyboard.parentElement;
 let keyboardField, keyboardTimer, keyboardLayout;
 let messageTimer;
-const presetIds = ['maps','youtube','siri','lock','app_list'];
+const maxMacros = 22;
+const powerButtons = [
+  {id:'power:on', name:'電源ON', power:'on'},
+  {id:'power:off', name:'電源OFF', power:'off'},
+];
 const settingsGroups = {
-  inputs: ['入力設定', ['channels'], renderInputs],
   general: ['動作設定', ['name', 'outputEnabled', 'timing'], renderGeneral],
   ble: ['Bluetooth設定', ['ble'], renderBleFields],
-  acc: ['ACC設定', ['acc'], renderAcc],
+  acc: ['電源OFF検知設定', ['acc'], renderAcc],
 };
-const configKeys = ['channels','buttons','macros','functions','functionOrder','name','outputEnabled','timing','ble','acc'];
+const configKeys = ['channels','buttons','buttonOrder','powerActions','macros','functions','functionOrder','name','outputEnabled','timing','ble','acc'];
 const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -54,11 +61,12 @@ function setText(id, value) {
   const node = $(id);
   if (node.textContent !== value) node.textContent = value;
 }
-function hasChanges() { return dirty || hasMacroEdits() || wifiDirty || previewingConfig || saving || wifiSaving; }
+function hasChanges() { return dirty || hasButtonEdits() || hasMacroEdits() || wifiDirty || previewingConfig || saving || wifiSaving; }
 function unsavedParts() {
   const labels = Object.values(settingsGroups).filter(group => group[1].some(changed)).map(group => group[0]);
-  return [previewingConfig && '読み込んだ設定', changed('buttons') && 'ボタン割当', (changed('macros') || changed('functions') || changed('functionOrder') || hasMacroEdits()) && '機能割当',
-    ...labels, wifiDirty && 'Wi-Fi'].filter(Boolean);
+  const inputs = config.channels.flatMap((_,i)=>inputChanged(i) ? [inputLabel(i)] : []);
+  return [previewingConfig && '読み込んだ設定', (changed('buttons') || changed('buttonOrder') || changed('powerActions') || hasButtonEdits()) && 'ボタン割当', (changed('macros') || changed('functions') || changed('functionOrder') || hasMacroEdits()) && '機能割当',
+    ...inputs, ...labels, wifiDirty && 'Wi-Fi'].filter(Boolean);
 }
 function changed(key) {
   if (key === 'buttons' || key === 'macros' || key === 'functions') {
@@ -70,12 +78,17 @@ function changed(key) {
 function refreshDirty() {
   dirty = configKeys.some(changed);
   for (const controls of document.querySelectorAll('.config-save')) controls.update();
+  for (const fields of document.querySelectorAll('.monitor-input-fields')) fields.disabled = saving;
   $('config-preview').hidden = !previewingConfig;
   $('save-preview').disabled = $('cancel-preview').disabled = saving;
   $('reset-functions').disabled = saving || previewingConfig;
   $('cancel-wifi').disabled = !wifiDirty || wifiSaving;
+  $('save-wifi').disabled = $('wifi-add').disabled = wifiSaving;
+  for (const button of $('wifi-saved-profiles').querySelectorAll('button')) button.disabled = wifiSaving;
   $('apply-learn').disabled = saving || applyingCapture;
+  $('save-button').disabled = $('discard-button').disabled = $('button-editor-fields').disabled = saving;
   $('save-macro').disabled = $('discard-macro').disabled = $('macro-editor-fields').disabled = saving;
+  $('duplicate-macro').disabled = saving || macroDeleting || config?.macros.length >= maxMacros;
 }
 function setDirty() { refreshDirty(); }
 function saveControls(label, hasEdits, apply, undo, id = '') {
@@ -135,12 +148,6 @@ function replaceItem(items, id, item) {
   return next;
 }
 function savedItem(key, item) { return saved[key].find(entry => entry.id === item.id); }
-function cancelItem(key, item, render) {
-  const original = savedItem(key, item);
-  config[key] = replaceItem(config[key], item.id, original && clone(original));
-  render();
-  refreshDirty();
-}
 function feedback(id, message, kind = '') {
   $(id).textContent = message; $(id).className = 'form-feedback '+kind;
 }
@@ -163,7 +170,8 @@ async function api(path, method = 'GET', data, retryToken = true) {
   if (path === 'ble/input-mode' && data?.enabled === false) options.keepalive = true;
   const controller = new AbortController(); options.signal = controller.signal;
   let timeoutMs = 10000;
-  if (method==='GET') {
+  if (path.startsWith('wifi/scan')) timeoutMs = 4000;
+  else if (method==='GET') {
     timeoutMs = path.startsWith('readings') ? freshReadingMs : path.startsWith('status') ? statusTimeoutMs : 4000;
   }
   const timeout = setTimeout(()=>controller.abort(),timeoutMs);
@@ -171,7 +179,12 @@ async function api(path, method = 'GET', data, retryToken = true) {
   if (data !== undefined) { options.headers['Content-Type'] = 'application/json'; options.body = JSON.stringify(data); }
   let response, result;
   try { response = await fetch('/api/' + path, options); result = await response.json(); }
-  catch(error) { throw new Error(error.name==='AbortError'?'本体の応答を待ちきれませんでした。入力は残っています。Wi-Fiの接続先を確認してください。':'本体と通信できません。入力は残っています。接続先を確認して再試行してください。'); }
+  catch(error) {
+    const failure = new Error(error.name==='AbortError' ? '本体の応答を待ちきれませんでした。入力は残っています。Wi-Fiの接続先を確認してください。' :
+      '本体と通信できません。入力は残っています。接続先を確認して再試行してください。');
+    failure.transport = true;
+    throw failure;
+  }
   finally { clearTimeout(timeout); }
   if(response.status===403 && method!=='GET' && retryToken) {
     csrf=(await api('session')).csrf;
@@ -193,12 +206,11 @@ async function connectWorkspace() {
   }
 }
 async function openWorkspace() {
-  config = await api('config'); saved = clone(config); histories = [[],[]];
+  config = await api('config'); saved = clone(config); histories = [[],[],[]];
   chartClock = undefined; chartCursor = null; lastReadingAt = -Infinity;
-  wifiDirty = false;
-  $('wifi-password').value = '';
-  $('show-wifi-password').checked = false;
-  $('wifi-password').type = 'password';
+  renderSavedWifiProfiles([]);
+  wifiEditSsid = saved.ssid;
+  resetWifiEditor(wifiEditSsid);
   learningButton = null; previewingConfig = false; renderAll();
   $('message').hidden = true;
   $('opening').hidden = true; $('workspace').hidden = false;
@@ -207,16 +219,13 @@ async function openWorkspace() {
 }
 function renderAll() {
   $('device-name').textContent = config.name;
-  if(!wifiDirty) $('wifi-ssid').value = config.ssid;
-  renderLive(); renderInputs(); renderButtons(); renderMacros(); renderSettings();
-  renderBleFields();
+  renderLive(); renderButtons(); renderMacros();
   for (const [id, [label, keys, render]] of Object.entries(settingsGroups)) {
+    render();
     $(id+'-save').replaceChildren(saveControls(label, () => keys.some(changed),
-      () => id === 'inputs' ? saveInputs() : saveSettings(keys), () => {
-        if (id === 'inputs') cancelInputUnits();
+      () => saveSettings(keys), () => {
         for (const key of keys) config[key] = clone(saved[key]);
         render();
-        if (id === 'inputs') renderButtons();
         refreshDirty();
         checkInputFocus();
       }, id));
@@ -231,14 +240,29 @@ function renderBleFields() {
   $('ble-name-input').closest('label').classList.add('wide');
 }
 function renderLive() {
-  $('live-cards').replaceChildren(...config.channels.map((ch,i) => el('section',{class:'panel'},
-    el('div',{class:'card-heading'},el('h3',{'data-channel-label':i},channelName(i)),el('span',{class:'badge'},'GPIO ' + [36,39][i])),
+  $('live-cards').replaceChildren(...config.channels.map((_,i) => el('section',{class:'panel'},
+    el('div',{class:'card-heading'},el('h3',{id:'channel-title-'+i},channelName(i)),el('span',{class:'badge'},'GPIO ' + [36,39][i])),
     el('div',{id:'reading-button-'+i,class:'read-button'},'—'),
     el('div',{class:'metrics'},...['ADC','mV','Ω（推定）'].map((name,j) => el('div',{class:'metric'},el('strong',{id:'metric-'+i+'-'+j},'—'),el('small',{},name)))),
+    el('p',{id:'reading-detail-'+i,class:'muted'},'測定待ち'),
     el('canvas',{id:'chart-'+i,'aria-label':channelName(i)+'の電圧 (mV)',role:'img'}),
-    el('p',{id:'reading-detail-'+i,class:'muted'},'測定待ち'))));
+    el('details',{class:'monitor-settings',id:'input-settings-'+i},el('summary',{},'入力の詳細設定'),
+      el('p',{class:'muted'},'未押下の中心値を設定するときは、すべてのスイッチを離してください。'),
+      el('fieldset',{id:'input-fields-'+i,class:'fields monitor-input-fields','aria-label':inputLabel(i)}),
+      saveControls(inputLabel(i),()=>inputChanged(i),()=>saveInputs(i),()=>cancelInputs(i),'input-'+i)))),
+    el('section',{class:'panel wide'},
+      el('div',{class:'card-heading'},el('h3',{},'電源電圧'),el('span',{class:'badge'},'D34 / GPIO 34')),
+      el('p',{id:'power-voltage',class:'read-button'},'測定待ち'),
+      el('canvas',{id:'chart-2','aria-label':'電源電圧 (mV)',role:'img'}),
+      el('details',{class:'monitor-settings',id:'power-settings'},el('summary',{},'入力の詳細設定'),
+        el('p',{class:'muted'},'D34端子の電圧がしきい値＋100mV以上でON、しきい値未満が設定時間続くとOFFと判定します。'),
+        el('fieldset',{id:'acc-fields',class:'fields monitor-input-fields','aria-label':'電源OFF検知設定'}),
+        el('div',{id:'acc-save'}))));
+  config.channels.forEach((_,index)=>renderInputs(index));
 }
 const channelUnit = mode => ({adc:'ADC', mv:'mV', ohm:'Ω'}[mode]);
+const inputLabel = index => 'KEY'+(index+1)+'の入力設定';
+const inputChanged = index => !equal(config.channels[index], saved.channels[index]);
 function channelName(index) {
   const key = 'KEY' + (index + 1);
   const name = config.channels[index].name.trim();
@@ -257,26 +281,32 @@ function changedInputUnits() {
 function buttonNeedsInputSave(button, units = changedInputUnits()) {
   return units.has(button.channel) || units.has(savedItem('buttons', button)?.channel);
 }
-async function saveInputs() {
-  if (config.channels.some(channel =>
-    ['pullup','supplyMv','idleCenter','idleTolerance','hysteresis'].some(key => !Number.isFinite(channel[key])))) {
+async function saveInputs(index) {
+  const channel = config.channels[index];
+  if (['pullup','supplyMv','idleCenter','idleTolerance','hysteresis'].some(key => !Number.isFinite(channel[key]))) {
     throw new Error('入力設定の数値と未押下の中心値を設定してください。');
   }
-  const units = changedInputUnits();
-  if (!units.size) {
-    const result = await saveConfig(fieldsFor(['channels']));
+  const channels = saved.channels.map((stored,i)=>i===index ? channel : stored);
+  const pendingUnits = changedInputUnits();
+  if (!pendingUnits.has(index)) {
+    const result = await saveConfig({channels});
     refreshChannelNames();
     return result;
   }
-  const buttons = saved.buttons.filter(button => !units.has(button.channel) &&
-    !config.buttons.some(draft => draft.id === button.id && units.has(draft.channel)));
+  const units = new Set([index]);
   const recalibrated = config.buttons.filter(button => buttonNeedsInputSave(button, units));
+  const moved = recalibrated.find(button=>button.channel!==index && pendingUnits.has(button.channel));
+  if (moved) throw new Error(moved.name+'の移動先の入力設定を先に保存するか、ボタンの移動を取り消してください。');
   if (recalibrated.some(button => !Number.isFinite(button.center) || !Number.isFinite(button.tolerance))) {
     throw new Error('判定単位を変更した系統のボタンを学習し、許容幅を確認してください。');
   }
-  buttons.push(...recalibrated);
+  const buttons = saved.buttons.flatMap(button=>{
+    const draft = recalibrated.find(item=>item.id===button.id);
+    return draft ? [draft] : button.channel===index ? [] : [button];
+  });
+  buttons.push(...recalibrated.filter(button=>!savedItem('buttons',button)));
   const outputBeforeSave = config.outputEnabled;
-  const result = await saveConfig({channels:config.channels, buttons, outputEnabled:false});
+  const result = await saveConfig({channels, buttons, outputEnabled:false});
   if (config.outputEnabled === outputBeforeSave) {
     config.outputEnabled = false;
     $('output-enabled-input').checked = false;
@@ -286,23 +316,25 @@ async function saveInputs() {
   return result;
 }
 function refreshChannelNames() {
-  for (const title of document.querySelectorAll('[data-channel-label]')) {
-    title.textContent = channelName(Number(title.dataset.channelLabel));
+  for (let index=0; index<config.channels.length; index++) {
+    const name = channelName(index);
+    setText('channel-title-'+index,name);
+    $('chart-'+index).setAttribute('aria-label',name+'の電圧 (mV)');
   }
 }
-function cancelInputUnits(units = changedInputUnits()) {
+function cancelInputUnits(units) {
   for (const button of config.buttons.filter(button => buttonNeedsInputSave(button, units))) {
     const original = savedItem('buttons', button);
     if (original) button.channel = original.channel;
     button.center = original?.center ?? null;
   }
 }
-function saveButton(button) {
-  if (buttonNeedsInputSave(button)) throw new Error('判定単位を変更中です。本体設定の「入力設定を保存」で対象のボタンをまとめて反映してください。');
-  if (!Number.isFinite(button.center) || !Number.isFinite(button.tolerance)) {
-    throw new Error(button.name+'の中心値と許容幅を入力するか、学習してください。');
-  }
-  return saveConfig({buttons:replaceItem(saved.buttons, button.id, button)});
+function cancelInputs(index) {
+  if (changedInputUnits().has(index)) cancelInputUnits(new Set([index]));
+  config.channels[index] = clone(saved.channels[index]);
+  renderInputs(index);
+  refreshDirty();
+  checkInputFocus();
 }
 function hasFreshReading() {
   return performance.now() - lastReadingAt < freshReadingMs;
@@ -324,36 +356,32 @@ function setIdleFromReading(index, input) {
   setDirty();
   note(channelName(index)+'の未押下の中心値に '+channel.idleCenter+' '+channelUnit(channel.mode)+' を設定しました。');
 }
-function renderInputs() {
-  $('input-cards').replaceChildren(...config.channels.map((channel, index) => {
-    const idleCenter = field('未押下の中心値', channel, 'idleCenter', 'number', {min:0,step:'any'});
-    const setIdle = el('button', {type:'button',class:'secondary',
-      onclick:()=>setIdleFromReading(index,idleCenter.querySelector('input'))}, '現在値を設定する');
-    const fields = el('div', {class:'fields'},
-      field('系統名', channel, 'name', 'text', {maxlength:24}),
-      selectField('判定単位', [['adc','ADC値'], ['mv','電圧 mV'], ['ohm','推定抵抗値 Ω']], channel.mode, value => {
-        if (value === saved.channels[index].mode && !previewingConfig) {
-          channel.mode = value;
-          channel.idleCenter = saved.channels[index].idleCenter;
-          cancelInputUnits(new Set([index]));
-          renderButtons();
-          refreshDirty();
-        } else if (confirm('単位を変更すると、その系統の未押下範囲とボタンの中心値を測り直す必要があります。校正後、「入力設定を保存」でまとめて反映します。保存時にキー送信はOFFになります。')) {
-          channel.mode = value;
-          channel.idleCenter = null;
-          for (const button of config.buttons.filter(button=>button.channel===index)) button.center = null;
-          renderButtons();
-          refreshDirty();
-        }
-        renderInputs();
-      }),
-      field('プルアップ抵抗 Ω', channel, 'pullup', 'number', {min:10,max:1000000,step:'any'}),
-      field('供給電圧 mV', channel, 'supplyMv', 'number', {min:1000,max:3600,step:'any'}),
-      el('div',{class:'field-with-action wide'},idleCenter,setIdle),
-      field('未押下の許容幅 ±', channel, 'idleTolerance', 'number', {min:0.1,step:'any'}),
-      field('ヒステリシス', channel, 'hysteresis', 'number', {min:0,step:'any'}));
-    return el('section', {class:'panel'}, el('h3', {'data-channel-label':index}, channelName(index)), fields);
-  }));
+function renderInputs(index) {
+  const channel = config.channels[index];
+  const idleCenter = field('未押下の中心値', channel, 'idleCenter', 'number', {min:0,step:'any'});
+  const idleInput = idleCenter.querySelector('input');
+  const setIdle = el('button', {type:'button',class:'secondary',
+    onclick:()=>setIdleFromReading(index,idleInput)}, '現在値を設定する');
+  const unitField = selectField('判定単位', [['adc','ADC値'], ['mv','電圧 mV'], ['ohm','推定抵抗値 Ω']], channel.mode, value => {
+    if (value === saved.channels[index].mode && !previewingConfig) {
+      channel.mode = value;
+      channel.idleCenter = saved.channels[index].idleCenter;
+      cancelInputUnits(new Set([index]));
+    } else if (confirm('単位を変更すると、未押下範囲とボタンの中心値を測り直す必要があります。校正後、この系統の入力設定を保存してください。保存時にキー送信はOFFになります。')) {
+      channel.mode = value;
+      channel.idleCenter = null;
+      for (const button of config.buttons.filter(button=>button.channel===index)) button.center = null;
+    }
+    unitField.querySelector('select').value = channel.mode;
+    idleInput.value = channel.idleCenter ?? '';
+    refreshDirty();
+  });
+  $('input-fields-'+index).replaceChildren(field('系統名', channel, 'name', 'text', {maxlength:24}), unitField,
+    field('プルアップ抵抗 Ω', channel, 'pullup', 'number', {min:10,max:1000000,step:'any'}),
+    field('供給電圧 mV', channel, 'supplyMv', 'number', {min:1000,max:3600,step:'any'}),
+    el('div',{class:'field-with-action wide'},idleCenter,setIdle),
+    field('未押下の許容幅 ±', channel, 'idleTolerance', 'number', {min:0.1,step:'any'}),
+    field('ヒステリシス', channel, 'hysteresis', 'number', {min:0,step:'any'}));
 }
 function openLearning(button) {
   learningButton = button;
@@ -400,17 +428,17 @@ function captureReading(index) {
   $('learn-instruction').hidden = $('learn-cards').hidden = true;
   $('learn-confirmation').hidden = $('apply-learn').hidden = false;
   setText('learn-confirmation', channelName(index)+' · '+value+' '+channelUnit(channel.mode));
-  const staged = previewingConfig || buttonNeedsInputSave({...learningButton, ...capturedReading});
+  const staged = buttonIsStaged({...learningButton, ...capturedReading});
   setText('apply-learn', staged ? '学習値を設定' : '適用して保存');
   feedback('learn-feedback', previewingConfig ? '設定の復元時に一緒に保存されます。' : staged ?
-    '判定単位を変更中です。入力とボタンの校正後に「入力設定を保存」を押してください。' : '');
+    '判定単位を変更中です。校正後に対象系統の入力設定を保存してください。' : '');
   $('apply-learn').focus();
 }
 async function applyLearning() {
   if (!capturedReading || !learningButton || applyingCapture || saving) return;
   const button = learningButton;
   const learned = {...button, ...capturedReading};
-  const staged = previewingConfig || buttonNeedsInputSave(learned);
+  const staged = buttonIsStaged(learned);
   const channel = config.channels[learned.channel];
   const stored = saved.channels[learned.channel];
   if (!staged && channel.mode === 'ohm' && (channel.pullup !== stored.pullup || channel.supplyMv !== stored.supplyMv)) {
@@ -421,12 +449,12 @@ async function applyLearning() {
   $('close-learn').disabled = true;
   refreshDirty();
   try {
-    if (!staged) note((await saveButton(learned)).message);
-    Object.assign(button, capturedReading);
+    Object.assign(button, await storeButton(learned));
     $('learn-dialog').close();
-    renderButtons();
-    refreshDirty();
-    document.querySelector('[data-button-id="'+button.id+'"] .learn-button')?.focus();
+    setText('button-title','ボタンの詳細設定');
+    renderButtonEditor();
+    buttonFeedback(staged ? '学習値を下書きに反映しました。' : '学習値を保存しました。');
+    $('learn-button').focus();
     checkInputFocus();
   } catch (error) {
     feedback('learn-feedback',error.message,'error');
@@ -437,27 +465,30 @@ async function applyLearning() {
   }
 }
 function channelHasSpace(channel, except) {
-  return config.buttons.filter(button=>button !== except && button.channel===channel).length < 16;
+  return config.buttons.filter(button=>button.id !== except?.id && button.channel===channel).length < 16;
 }
-const macroAction = id => presetIds.includes(id) ? id : 'macro:'+id;
-function actionOptions(isLong) {
-  return [['none','未割り当て'],...config.functions.filter(m=>isLong || m.id!=='passcode').map(m=>[m.id,m.name]),
+const macroAction = id => 'macro:'+id;
+function actionOptions() {
+  return [['none','未割り当て'],...config.functions.map(m=>[m.id,m.name]),
     ...config.macros.map(m=>[macroAction(m.id),m.name])];
 }
 function actionSteps(settings, action) {
   if (action.startsWith('macro:')) return settings.macros.find(m=>m.id===action.slice(6))?.steps;
   return (settings.functions.find(m=>m.id===action) || settings.macros.find(m=>m.id===action))?.steps;
 }
-const confirmTestDigits = () => confirm('接続先のロックを解除して、メモの空欄を開いてください。テスト用に 0123456789 を送信します。');
 async function testAction(action) {
   if (testPending) return;
-  if (action==='test_digits' && !confirmTestDigits()) return;
-  if ($('learn-dialog').open) throw new Error('学習画面を閉じてからテストしてください。');
-  if (!equal(actionSteps(config, action), actionSteps(saved, action))) {
-    throw new Error('機能の変更を保存するか、機能割当で編集中の内容をテストしてください。');
+  const draft = buttonDraft;
+  buttonFeedback('送信準備中…');
+  try {
+    if (!equal(actionSteps(config, action), actionSteps(saved, action))) {
+      throw new Error('機能の変更を保存するか、機能割当で編集中の内容をテストしてください。');
+    }
+    const result = await sendTest({action});
+    if (buttonDraft === draft && result) buttonFeedback(result.message);
+  } catch (error) {
+    if (buttonDraft === draft) buttonFeedback(error.message, 'error');
   }
-  const result = await sendTest({action});
-  if (result) note(result.message);
 }
 async function sendTest(payload) {
   if (testPending) return;
@@ -482,70 +513,163 @@ async function sendTest(payload) {
   }
 }
 function renderButtons() {
-  const openDetails = new Set([...document.querySelectorAll('#button-cards details[open]')].map(detail=>detail.closest('[data-button-id]').dataset.buttonId));
-  $('button-cards').replaceChildren(...config.buttons.map(button => {
-    const labels = config.channels.map((channel,index)=>[index, channelName(index)]);
-    const unit = channelUnit(config.channels[button.channel].mode);
-    const title = el('h3', {}, button.name);
-    const nameField = field('ボタン名', button, 'name', 'text', {maxlength:32});
-    nameField.querySelector('input').addEventListener('input', () => { title.textContent = button.name; });
-    const channelField = selectField('入力系統',labels,button.channel,value=>{
-      const next = Number(value);
-      if (config.channels[button.channel].mode !== config.channels[next].mode) button.center = null;
-      button.channel = next;
-      setDirty(); renderButtons();
+  const rows = new Map([...config.buttons,...powerButtons].map(button=>[button.id,assignmentRow(button.id,button.name,{
+    'data-button-id':button.id,onclick:()=>openButton(button)
+  })]));
+  renderAssignmentOrder($('button-list'),rows,config.buttonOrder);
+}
+function hasButtonEdits() {
+  if (!buttonDraft) return false;
+  return buttonDraft.power ? buttonDraft.action !== config.powerActions[buttonDraft.power] :
+    !equal(buttonDraft, config.buttons.find(button=>button.id===buttonDraft.id));
+}
+function buttonIsStaged(button) { return previewingConfig || buttonNeedsInputSave(button); }
+function buttonFeedback(message = '', kind = '') {
+  feedback('button-feedback', message, kind);
+  $('button-feedback').hidden = !message;
+}
+function openButton(button) {
+  buttonDraft = clone(button);
+  buttonFeedback();
+  if (button.power) {
+    buttonDraft.action = config.powerActions[button.power];
+    setText('button-title',button.name);
+    renderPowerButtonEditor();
+  } else {
+    setText('button-title',config.buttons.some(item=>item.id===button.id) ? 'ボタンの詳細設定' : 'ボタンを追加');
+    renderButtonEditor();
+  }
+  $('button-dialog').showModal();
+  $('button-scroll').scrollTop = 0;
+  $('button-title').focus();
+}
+function closeButton() {
+  const id = buttonDraft.id;
+  buttonDraft = null;
+  $('button-dialog').close();
+  $('button-fields').replaceChildren();
+  (document.querySelector('#button-list [data-button-id="'+CSS.escape(id)+'"]') || $('add-button')).focus();
+  checkInputFocus();
+}
+async function storeButton(button) {
+  const updated = {...button};
+  if (!config.buttons.some(item=>item.id===button.id)) {
+    updated.name = button.name.trim();
+    if (!updated.name) throw new Error('ボタン名を入力してください。');
+    if (config.buttons.some(item=>item.name.trim().normalize('NFKC')===updated.name.normalize('NFKC'))) {
+      throw new Error('ほかのボタンと異なる名前を入力してください。');
+    }
+  }
+  if (!buttonIsStaged(updated)) {
+    if (!Number.isFinite(updated.center) || !Number.isFinite(updated.tolerance)) {
+      throw new Error(updated.name+'の中心値と許容幅を入力するか、学習してください。');
+    }
+    note((await saveConfig({buttons:replaceItem(saved.buttons, updated.id, updated)})).message);
+  }
+  config.buttons = replaceItem(config.buttons, updated.id, updated);
+  renderButtons();
+  refreshDirty();
+  return updated;
+}
+async function saveButtonDraft() {
+  if (saving || !buttonDraft) return;
+  if (buttonDraft.power) {
+    if (!hasButtonEdits()) { closeButton(); return; }
+    const {power, action} = buttonDraft;
+    buttonFeedback(previewingConfig ? '下書きに保存しています…' : '保存中…');
+    try {
+      if (!previewingConfig) note((await saveConfig({powerActions:{...saved.powerActions,[power]:action}})).message);
+      config.powerActions[power] = action;
+      closeButton();
+      refreshDirty();
+    } catch (error) { buttonFeedback(error.message, 'error'); }
+    return;
+  }
+  const staged = buttonIsStaged(buttonDraft);
+  if (!hasButtonEdits() && (staged || equal(buttonDraft,savedItem('buttons',buttonDraft)))) { closeButton(); return; }
+  buttonFeedback(staged ? '下書きに保存しています…' : '保存中…');
+  try {
+    await storeButton(buttonDraft);
+    closeButton();
+  } catch (error) {
+    buttonFeedback(error.message, 'error');
+  }
+}
+async function deleteButton() {
+  const button = buttonDraft;
+  if (saving || !button || button.power || !confirm(button.name+'を削除しますか？')) return;
+  buttonFeedback('削除しています…');
+  try {
+    if (!previewingConfig && savedItem('buttons', button)) {
+      note((await saveConfig({buttons:replaceItem(saved.buttons, button.id)})).message);
+    }
+    config.buttons = replaceItem(config.buttons, button.id);
+    renderButtons();
+    refreshDirty();
+    closeButton();
+  } catch (error) {
+    buttonFeedback(error.message, 'error');
+  }
+}
+function renderPowerButtonEditor() {
+  const button = buttonDraft;
+  const test = el('button',{type:'button',class:'secondary',disabled:button.action==='none',
+    onclick:()=>testAction(button.action)},'テスト');
+  const options = [...actionOptions(),['power_lock','画面ロック（標準）']];
+  const action = selectField(button.name+'時に実行する機能',options,button.action,value=>{
+    button.action = value;
+    test.disabled = value === 'none';
+  });
+  setText('save-button',previewingConfig ? '下書きに保存' : '保存');
+  $('delete-button').hidden = true;
+  $('button-fields').replaceChildren(el('div',{class:'field-with-action'},action,test));
+}
+function renderButtonEditor() {
+  const button = buttonDraft;
+  const labels = config.channels.map((_,index)=>[index, channelName(index)]);
+  const center = field('中心値',button,'center','number',{min:0,step:'any'});
+  const unit = el('p',{class:'muted'},'単位 '+channelUnit(config.channels[button.channel].mode));
+  const updateSaveLabel = () => setText('save-button', buttonIsStaged(button) ? '下書きに保存' : '保存');
+  const channel = selectField('入力系統',labels,button.channel,value=>{
+    const next = Number(value), mode = config.channels[next].mode;
+    if (config.channels[button.channel].mode !== mode) {
+      button.center = null;
+      center.querySelector('input').value = '';
+    }
+    button.channel = next;
+    unit.textContent = '単位 '+channelUnit(mode);
+    updateSaveLabel();
+  });
+  for (const option of channel.querySelectorAll('option')) option.disabled = !channelHasSpace(Number(option.value), button);
+
+  const actions = el('div',{class:'button-actions'});
+  const fields = [];
+  const volumeRepeats = () => ['volume_up','volume_down'].includes(button.shortAction);
+  const updateActions = () => {
+    for (const {key, select, test} of fields) {
+      select.disabled = key !== 'shortAction' && volumeRepeats();
+      select.value = button[key];
+      test.disabled = select.disabled || button[key] === 'none';
+    }
+  };
+  const options = actionOptions();
+  for (const [key,label] of [['shortAction','短押し'],['doubleAction','ダブルクリック'],['longAction','長押し']]) {
+    const action = selectField(label,options,button[key],value=>{
+      button[key] = value;
+      if (key === 'shortAction' && volumeRepeats()) button.doubleAction = button.longAction = 'none';
+      updateActions();
     });
-    for (const option of channelField.querySelectorAll('option')) {
-      option.disabled = !channelHasSpace(Number(option.value), button);
-    }
-    const actions = el('div',{class:'button-actions'});
-    for (const [key,label] of [['shortAction','短押し'],['doubleAction','ダブルクリック'],['longAction','長押し']]) {
-      const selected = button[key];
-      const unavailable = key !== 'shortAction' && ['volume_up','volume_down'].includes(button.shortAction);
-      const shown = selected.startsWith('macro:') && presetIds.includes(selected.slice(6)) ? selected.slice(6) : selected;
-      const action = selectField(label,actionOptions(key==='longAction'),shown,value=>{
-        button[key]=value;
-        if (key==='shortAction' && ['volume_up','volume_down'].includes(value)) button.doubleAction=button.longAction='none';
-        setDirty(); renderButtons();
-      });
-      action.querySelector('select').disabled = unavailable;
-      const digitsTest = selected==='passcode';
-      const test = el('button', {type:'button',class:'secondary',
-        disabled: unavailable || selected==='none',
-        'aria-label':digitsTest ? '数字入力をテスト' : label+'をテスト',
-        onclick:()=>run(()=>testAction(digitsTest ? 'test_digits' : selected))}, digitsTest ? '数字テスト' : 'テスト');
-      actions.append(el('div',{class:'field-with-action'},action,test));
-    }
-    const summary = el('span');
-    const updateSummary = () => {
-      const learned = Number.isFinite(button.center);
-      summary.className = 'badge ' + (learned?'good':'warn');
-      summary.textContent = learned ? channelName(button.channel)+' · '+button.center+' '+unit : '未学習';
-    };
-    updateSummary();
-    const center = field('中心値',button,'center','number',{min:0,step:'any'});
-    center.querySelector('input').addEventListener('input',updateSummary);
-    const detail = el('details',{},el('summary',{},'入力系統・中心値・許容幅'),el('div',{class:'fields'},
-      channelField, center,
-      field('許容幅 ±',button,'tolerance','number',{min:0.1,step:'any'}),
-      el('p',{class:'muted wide'},'単位 '+unit)));
-    detail.open = openDetails.has(button.id);
-    return el('section',{class:'button-card','data-button-id':button.id},
-      el('div',{class:'card-heading'},title,
-        el('button',{type:'button',class:'quiet',onclick:()=>run(async()=>{
-          if (!confirm(button.name+'を削除しますか？')) return;
-          if (!previewingConfig && savedItem('buttons', button)) {
-            note((await saveConfig({buttons:replaceItem(saved.buttons, button.id)})).message);
-          }
-          config.buttons=replaceItem(config.buttons, button.id);
-          renderButtons();refreshDirty();
-        })},'削除')),
-      nameField,
-      el('div',{class:'button-learn-row'},summary,
-        el('button',{type:'button',class:'learn-button',onclick:()=>openLearning(button)},'学習')),
-      actions, detail, saveControls('ボタン', () => !equal(button, savedItem('buttons', button)),
-        () => saveButton(button), () => cancelItem('buttons', button, renderButtons)));
-  }));
+    const test = el('button', {type:'button',class:'secondary','aria-label':label+'をテスト',
+      onclick:()=>testAction(button[key])}, 'テスト');
+    fields.push({key, select:action.querySelector('select'), test});
+    actions.append(el('div',{class:'field-with-action'},action,test));
+  }
+  updateActions();
+  updateSaveLabel();
+  $('delete-button').hidden = !config.buttons.some(item=>item.id===button.id);
+  $('button-fields').replaceChildren(field('ボタン名',button,'name','text',{id:'button-name-input',maxlength:32}), actions,
+    el('div',{class:'field-with-action'},channel,el('button',{type:'button',id:'learn-button',onclick:()=>openLearning(button)},'学習')),
+    el('div',{class:'fields'},center,field('許容幅 ±',button,'tolerance','number',{min:0.1,step:'any'})),unit);
 }
 const shortcutModifiers = [[1,'Control'],[4,'Option'],[2,'Shift'],[8,'Command']];
 const rightModifiers = shortcutModifiers.map(([bit,label])=>[bit << 4,'右'+label]);
@@ -556,7 +680,7 @@ const functionKeys = (first,number) => [0,6].map(offset=>
 const shortcutRows = [
   keyRange(30,'1234567890'),
   ...['QWERTYUIOP','ASDFGHJKL','ZXCVBNM'].map(row=>Array.from(row,key=>[key.charCodeAt(0)-61,key])),
-  [[41,'Esc'],[43,'Tab'],[57,'Caps Lock'],[44,'Space'],[40,'Enter'],[42,'⌫']],
+  [[41,'Esc'],[43,'Tab'],[57,'Caps Lock'],[145,'英数'],[44,'Space'],[40,'Enter'],[42,'⌫']],
   keyRange(73,['Insert','Home','Pg Up','Delete','End','Pg Down']),
   [[80,'←'],[82,'↑'],[81,'↓'],[79,'→']],
 ];
@@ -666,89 +790,200 @@ function clearMacroReference(buttons, id) {
     return updated;
   });
 }
-const macroList = $('macro-list');
-let draggedFunction, functionDropTarget;
+function clearPowerMacroReference(actions, id) {
+  const reference = macroAction(id);
+  return {on:actions.on===reference?'none':actions.on,off:actions.off===reference?'none':actions.off};
+}
+function assignmentRow(id, name, attrs) {
+  return el('li',{'data-order-id':id,draggable:'true'},el('button',{
+    type:'button',class:'secondary','aria-haspopup':'dialog',...attrs
+  },name));
+}
+function renderAssignmentOrder(list, rows, storedOrder) {
+  const order = new Set([...storedOrder.split(','),...rows.keys()]);
+  list.replaceChildren(...[...order].map(id=>rows.get(id)).filter(Boolean));
+}
 function renderMacros() {
   const rows = new Map();
   for (const group of ['functions','macros']) for (const m of config[group]) {
     const action = group==='macros' ? macroAction(m.id) : m.id;
-    rows.set(action,el('li',{draggable:'true','data-action':action},el('button',{
-      type:'button',class:'secondary','data-macro-id':m.id,'data-group':group,'aria-haspopup':'dialog',onclick:()=>openMacro(m, group)
-    }, m.name)));
+    rows.set(action,assignmentRow(action,m.name,{
+      'data-macro-id':m.id,'data-group':group,onclick:()=>openMacro(m,group)
+    }));
   }
-  const order = new Set([...config.functionOrder.split(','),...rows.keys()]);
-  macroList.replaceChildren(...[...order].map(action=>rows.get(action)).filter(Boolean));
-  $('add-macro').disabled = config.macros.length >= 16;
+  renderAssignmentOrder($('macro-list'),rows,config.functionOrder);
+  $('add-macro').disabled = config.macros.length >= maxMacros;
 }
-function markFunctionDrop(target) {
-  if (target===functionDropTarget) return;
-  functionDropTarget?.classList.remove('drop-target');
-  functionDropTarget = target;
-  target?.classList.add('drop-target');
-}
-macroList.addEventListener('dragstart',event=>{
-  const row = event.target.closest('li');
-  if (!row || saving) { event.preventDefault(); return; }
-  draggedFunction = row;
-  row.classList.add('dragging');
-  event.dataTransfer.effectAllowed = 'move';
-  event.dataTransfer.setData('text/plain',row.dataset.action);
-});
-macroList.addEventListener('dragover',event=>{
-  if (!draggedFunction || saving) return;
-  const row = event.target.closest('li');
-  markFunctionDrop(row !== draggedFunction ? row : null);
-  if (!functionDropTarget) return;
-  event.preventDefault();
-  event.dataTransfer.dropEffect = 'move';
-});
-macroList.addEventListener('dragleave',event=>{
-  if (!macroList.contains(event.relatedTarget)) markFunctionDrop(null);
-});
-macroList.addEventListener('dragend',()=>{
-  draggedFunction?.classList.remove('dragging');
-  draggedFunction = null;
-  markFunctionDrop(null);
-});
-macroList.addEventListener('drop',event=>{
-  const target = event.target.closest('li');
-  if (!draggedFunction || !target || target===draggedFunction || saving) return;
-  event.preventDefault();
-  const order = [...macroList.children].map(row=>row.dataset.action);
-  const from = order.indexOf(draggedFunction.dataset.action);
-  const to = order.indexOf(target.dataset.action);
-  order.splice(to,0,order.splice(from,1)[0]);
-  draggedFunction = null;
-  markFunctionDrop(null);
-  const previous = config.functionOrder;
-  config.functionOrder = order.join(',');
-  renderMacros();
-  if (previewingConfig) { refreshDirty(); return; }
-  void run(async()=>{
-    try {
-      await saveSettings(['functionOrder']);
-      note('機能の並び順を保存しました。');
-    } catch (error) {
-      config.functionOrder = previous;
-      renderMacros(); refreshDirty();
-      throw error;
-    }
+function enableAssignmentReorder(list, key, label, render) {
+  let source, target, touch, holdTimer, frame = 0;
+  const rowFor = element => {
+    const row = element?.closest('li[data-order-id]');
+    return row?.parentElement===list ? row : null;
+  };
+  const setTarget = row => {
+    const next = row===source ? null : row;
+    if (next===target) return;
+    target?.classList.remove('drop-target');
+    target = next;
+    target?.classList.add('drop-target');
+  };
+  const clearDrag = () => {
+    source?.classList.remove('dragging');
+    source = null;
+    setTarget(null);
+  };
+  const startDrag = row => {
+    source = row;
+    row.classList.add('dragging');
+  };
+  function finishDrag(destination) {
+    const moved = source;
+    clearDrag();
+    if (!moved || !destination || moved===destination || saving || moved.parentElement!==list || destination.parentElement!==list) return;
+    const previous = config[key];
+    const items = [...list.children];
+    const from = items.indexOf(moved), to = items.indexOf(destination);
+    items.splice(to,0,items.splice(from,1)[0]);
+    const restoreFocus = moved.contains(document.activeElement);
+    const refresh = () => {
+      render();
+      refreshDirty();
+      if (restoreFocus) list.querySelector('[data-order-id="'+CSS.escape(moved.dataset.orderId)+'"] button')?.focus({preventScroll:true});
+    };
+    config[key] = items.map(row=>row.dataset.orderId).join(',');
+    refresh();
+    if (previewingConfig) return;
+    void run(async()=>{
+      try {
+        await saveConfig({[key]:config[key]});
+        note(label+'の並び順を保存しました。');
+      } catch (error) {
+        config[key] = previous;
+        refresh();
+        throw error;
+      }
+    });
+  }
+  list.addEventListener('dragstart',event=>{
+    const row = rowFor(event.target);
+    if (touch || !row || saving) { event.preventDefault(); return; }
+    startDrag(row);
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain',row.dataset.orderId);
   });
-});
+  list.addEventListener('dragover',event=>{
+    if (!source || touch || saving) return;
+    setTarget(rowFor(event.target));
+    if (!target) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+  });
+  list.addEventListener('dragleave',event=>{
+    if (!touch && !list.contains(event.relatedTarget)) setTarget(null);
+  });
+  list.addEventListener('dragend',()=>{ if (!touch) clearDrag(); });
+  list.addEventListener('drop',event=>{
+    if (!source || touch) return;
+    event.preventDefault();
+    finishDrag(rowFor(event.target));
+  });
+
+  function endTouch() {
+    clearTimeout(holdTimer);
+    cancelAnimationFrame(frame);
+    frame = 0;
+    touch = null;
+  }
+  function scrollNearEdge() {
+    frame = 0;
+    if (!touch || !source) return;
+    const edge = 64;
+    const y = touch.y;
+    const distance = y<edge ? y-edge : Math.max(0,y-(innerHeight-edge));
+    if (!distance) return;
+    const before = scrollY;
+    scrollBy(0,distance/5);
+    if (scrollY===before) return;
+    setTarget(rowFor(document.elementFromPoint(touch.x,touch.y)));
+    frame = requestAnimationFrame(scrollNearEdge);
+  }
+  list.addEventListener('touchstart',event=>{
+    if (touch) { endTouch(); clearDrag(); }
+    const row = rowFor(event.target);
+    if (event.touches.length!==1 || !row || saving) return;
+    const {identifier,clientX:x,clientY:y} = event.changedTouches[0];
+    touch = {identifier,x,y};
+    holdTimer = setTimeout(()=>{
+      if (saving || !row.isConnected) { endTouch(); return; }
+      startDrag(row);
+    },450);
+  },{passive:true});
+  list.addEventListener('contextmenu',event=>{ if (touch) event.preventDefault(); });
+  list.addEventListener('touchmove',event=>{
+    if (!touch) return;
+    const point = event.touches[0];
+    if (event.touches.length!==1 || point.identifier!==touch.identifier || !event.cancelable) {
+      endTouch(); clearDrag(); return;
+    }
+    const {clientX:x,clientY:y} = point;
+    if (!source) {
+      if (Math.hypot(x-touch.x,y-touch.y)>8) endTouch();
+      return;
+    }
+    event.preventDefault();
+    touch.x = x; touch.y = y;
+    setTarget(rowFor(document.elementFromPoint(x,y)));
+    if (!frame) frame = requestAnimationFrame(scrollNearEdge);
+  },{passive:false});
+  list.addEventListener('touchend',event=>{
+    if (!touch || !Array.from(event.changedTouches).some(point=>point.identifier===touch.identifier)) return;
+    endTouch();
+    if (source) event.preventDefault();
+    finishDrag(target);
+  },{passive:false});
+  list.addEventListener('touchcancel',()=>{ endTouch(); clearDrag(); });
+}
+enableAssignmentReorder($('button-list'),'buttonOrder','ボタン',renderButtons);
+enableAssignmentReorder($('macro-list'),'functionOrder','機能',renderMacros);
 function hasMacroEdits() {
   return !!macroDraft && (macroDeleting || !equal(macroDraft, config[macroGroup].find(m=>m.id===macroDraft.id)));
 }
-function openMacro(m, group = 'macros') {
+function openMacro(m, group = 'macros', copySource = null) {
   macroDraft = clone(m);
   macroGroup = group;
   macroDeleting = false;
-  $('delete-macro').hidden = group==='functions' || presetIds.includes(m.id) || !config.macros.some(item=>item.id===m.id);
+  macroCopySource = copySource;
+  const exists = config[group].some(item=>item.id===m.id);
+  $('duplicate-macro').hidden = !exists;
+  $('delete-macro').hidden = !exists || group==='functions';
+  setText('macro-title', copySource ? '機能の複製' : '機能の詳細設定');
   setText('save-macro', previewingConfig ? '下書きに保存' : '保存');
   renderMacroEditor();
   updateMacroDeletion();
-  $('macro-dialog').showModal();
+  if (!$('macro-dialog').open) $('macro-dialog').showModal();
   $('macro-scroll').scrollTop = 0;
   $('macro-title').focus();
+}
+function newMacroId() {
+  let id;
+  do {
+    const bytes = crypto.getRandomValues(new Uint8Array(8));
+    id = 'm'+Array.from(bytes, byte=>byte.toString(16).padStart(2,'0')).join('');
+  } while (config.macros.some(m=>m.id===id));
+  return id;
+}
+function duplicateMacro() {
+  if (!macroDraft || $('duplicate-macro').disabled || $('duplicate-macro').hidden) return;
+  const source = document.querySelector('#macro-list [data-group="'+macroGroup+'"][data-macro-id="'+macroDraft.id+'"]');
+  const names = new Set([...config.functions,...config.macros].map(m=>m.name));
+  let name;
+  for (let count = 1; ; ++count) {
+    const suffix = count===1 ? '（コピー）' : '（コピー'+count+'）';
+    const prefix = macroDraft.name.slice(0,32-suffix.length).replace(/[\uD800-\uDBFF]$/u,'');
+    name = prefix+suffix;
+    if (!names.has(name)) break;
+  }
+  openMacro({...macroDraft,id:newMacroId(),name}, 'macros', source);
 }
 function macroFeedback(message = '', kind = '') {
   feedback('macro-feedback', message, kind);
@@ -758,13 +993,15 @@ function updateMacroDeletion() {
   $('macro-fields').hidden = macroDeleting;
   setText('delete-macro', macroDeleting ? '削除を取り消す' : 'この機能を削除');
   macroFeedback(macroDeleting ? '保存するとこの機能が削除され、割り当てたボタンは未割り当てになります。' : '');
+  refreshDirty();
 }
 function closeMacro() {
   const id = macroDraft.id;
   macroDraft = null;
   $('macro-dialog').close();
   $('macro-fields').replaceChildren();
-  (document.querySelector('#macro-list [data-group="'+macroGroup+'"][data-macro-id="'+id+'"]') || $('add-macro')).focus();
+  (document.querySelector('#macro-list [data-group="'+macroGroup+'"][data-macro-id="'+id+'"]') || macroCopySource || $('add-macro')).focus();
+  macroCopySource = null;
   checkInputFocus();
 }
 async function saveMacro() {
@@ -778,12 +1015,17 @@ async function saveMacro() {
       if (macroDeleting) {
         const buttons = clearMacroReference(saved.buttons, m.id);
         if (!equal(buttons, saved.buttons)) fields.buttons = buttons;
+        const powerActions = clearPowerMacroReference(saved.powerActions, m.id);
+        if (!equal(powerActions, saved.powerActions)) fields.powerActions = powerActions;
       }
       macroFeedback('保存中…');
       note((await saveConfig(fields)).message);
     }
     config[macroGroup] = replaceItem(config[macroGroup], m.id, item);
-    if (macroDeleting) config.buttons = clearMacroReference(config.buttons, m.id);
+    if (macroDeleting) {
+      config.buttons = clearMacroReference(config.buttons, m.id);
+      config.powerActions = clearPowerMacroReference(config.powerActions, m.id);
+    }
     renderMacros();renderButtons();refreshDirty();closeMacro();
   } catch (error) {
     macroFeedback(error.message, 'error');
@@ -794,7 +1036,6 @@ function renderMacroEditor() {
   const card = $('macro-fields');
   card.replaceChildren(field('機能名',m,'name','text',{maxlength:32}));
   const operations = [['chord','キーボード／ショートカット'],['media','メディアキー'],['text','文字列'],['wait','待機']];
-  if (macroGroup==='functions' && m.id==='passcode') operations.push(['passcode','保存済みパスコード']);
   m.steps.forEach((s,index)=>{
     const operation = s.type;
     const fields=el('div',{class:'fields'},selectField('操作',operations,operation,value=>{
@@ -810,7 +1051,7 @@ function renderMacroEditor() {
         })
       },'キーボードで選ぶ')));
       if(s.type==='chord') {
-        const keyField = field('HIDキー番号（10進数）',s,'key','number',{min:0,max:115,step:1});
+        const keyField = field('HIDキー番号（10進数）',s,'key','number',{min:0,max:145,step:1});
         const modifiers = el('div',{class:'modifiers'});
         for(const [bit,label] of allModifiers) {
           const check=el('input',{type:'checkbox',value:bit,checked:!!(s.modifiers&bit),onchange:event=>{s.modifiers=event.target.checked?s.modifiers|bit:s.modifiers&~bit;}});
@@ -832,19 +1073,12 @@ function renderMacroEditor() {
   card.append(el('div',{class:'actions'},el('button',{class:'secondary',disabled:m.steps.length>=32,onclick:()=>{m.steps.push({type:'wait',ms:500});renderMacroEditor();}},'ステップ追加'),
     el('button',{class:'secondary test-macro',onclick:async()=>{
       try {
-        const sample = m.steps.some(step=>step.type==='passcode');
-        if (sample && !confirmTestDigits()) return;
-        const steps = sample ? m.steps.map(step=>step.type==='passcode' ? {type:'text',text:'0123456789'} : step) : m.steps;
-        const result=await sendTest({steps});
+        const result=await sendTest({steps:m.steps});
         if (result && macroDraft===m) macroFeedback(result.message, 'good');
       } catch (error) {
         if (macroDraft===m) macroFeedback(error.message, 'error');
       }
     }},'機能をテスト')));
-}
-function renderSettings() {
-  renderGeneral();
-  renderAcc();
 }
 function renderGeneral() {
   const fields=$('general-fields');
@@ -852,8 +1086,9 @@ function renderGeneral() {
   for(const [key,label,min,max] of [['debounceMs','安定判定 ms',5,250],['longMs','長押し ms',400,5000],['doubleMs','ダブルクリック間隔 ms',100,600],['repeatDelayMs','音量の連続開始 ms',200,3000],['repeatMs','音量の連続間隔 ms',50,1000]])fields.append(field(label,config.timing,key,'number',{min,max,step:1}));
 }
 function renderAcc() {
-  $('acc-fields').replaceChildren(field('ACC連動を有効にする',config.acc,'enabled','checkbox'),
-    field('OFFしきい値 mV',config.acc,'thresholdMv','number',{min:100,max:3000,step:1}),field('OFF安定判定 ms',config.acc,'debounceMs','number',{min:100,max:10000,step:1}));
+  $('acc-fields').replaceChildren(
+    field('OFFしきい値 mV',config.acc,'thresholdMv','number',{min:100,max:3000,step:1}),
+    field('OFF安定判定 ms',config.acc,'debounceMs','number',{min:100,max:10000,step:1}));
 }
 function pruneChart(data, now) {
   const oldest = data.findIndex(point=>now-point.at<=chartWindowMs);
@@ -914,7 +1149,7 @@ function acceptReadings(s) {
   const receivedAt = performance.now();
   const elapsed = chartClock ? (s.uptimeMs - chartClock.deviceAt) >>> 0 : 0;
   if (elapsed > 0x7fffffff) {
-    chartClock = undefined; chartCursor = null; histories = [[],[]];
+    chartClock = undefined; chartCursor = null; histories = [[],[],[]];
   }
   const at = chartClock ? chartClock.at + elapsed : receivedAt;
   chartClock = {at, receivedAt, deviceAt:s.uptimeMs};
@@ -933,9 +1168,11 @@ function acceptReadings(s) {
   }
   if (activeTab!=='settings') return;
   for (const [deviceAt,...voltages] of s.history ?? []) appendChartPoint(deviceAt,voltages);
-  if (chartCursor === null && age < freshReadingMs) appendChartPoint(s.sampleAtMs,s.readings.map(r=>r.mv));
+  if (chartCursor === null && age < freshReadingMs) appendChartPoint(s.sampleAtMs,[...s.readings.map(r=>r.mv),s.powerMv]);
   if (monitorActive()) {
     renderLiveStatus(s.readings);
+    setText('power-voltage',Number.isFinite(s.powerMv) ? `${(s.powerMv/1000).toFixed(3)} V` :
+      s.sampleAtMs === null ? '測定待ち' : '測定不可');
     for (let i=0;i<histories.length;i++) drawChart(i,at);
   } else {
     for (const history of histories) pruneChart(history,at);
@@ -950,13 +1187,52 @@ function renderOperationLogs(s) {
   renderedLogs=key;
   $('logs').replaceChildren(...s.logs.slice().reverse().map(log=>el('li',{},el('time',{},(log.at/1000).toFixed(1)+'s'),log.message)));
 }
+function wifiProfile(ssid) { return wifiProfiles.find(profile => profile.ssid === ssid); }
+function updateWifiPasswordHint() {
+  $('wifi-password').placeholder=wifiProfile($('wifi-ssid').value)?.passwordSet ?
+    '登録済み（変更しない場合は入力不要）' : 'Wi-Fiパスワードを入力';
+}
+function resetWifiEditor(ssid) {
+  wifiDirty = false;
+  $('wifi-ssid').value = ssid;
+  $('wifi-password').value = '';
+  $('show-wifi-password').checked = false;
+  $('wifi-password').type = 'password';
+  $('wifi-open-network').checked = wifiProfile(ssid)?.passwordSet === false;
+  updateWifiPasswordHint();
+}
+function selectWifiEditor(ssid) {
+  if (wifiSaving || (wifiDirty && !confirm('Wi-Fiの未保存の入力を取り消しますか？'))) return;
+  wifiEditSsid = ssid;
+  resetWifiEditor(ssid);
+  feedback('wifi-feedback',ssid?'SSIDの接続設定を編集できます。':'追加するSSIDとパスワードを入力してください。');
+  refreshDirty();
+  $(ssid ? 'wifi-password' : 'wifi-ssid').focus();
+}
+function renderSavedWifiProfiles(profiles) {
+  if (equal(wifiProfiles, profiles)) return;
+  wifiProfiles = profiles;
+  const list = $('wifi-saved-profiles');
+  list.hidden = $('wifi-add').hidden = !profiles.length;
+  list.replaceChildren(...profiles.map(({ssid, passwordSet}) => el('li',{},
+    el('div',{class:'wifi-profile'},el('strong',{},ssid),el('span',{class:'muted'},passwordSet?'パスワード登録済み':'パスワードなし'),
+      el('button',{type:'button',class:'secondary','aria-label':ssid+'を編集',onclick:()=>selectWifiEditor(ssid)},'編集'),
+      el('button',{type:'button',class:'secondary','aria-label':ssid+'を削除',onclick:()=>run(()=>deleteWifi(ssid))},'削除')))));
+}
+function acceptWifiProfiles(profiles) {
+  renderSavedWifiProfiles(profiles);
+  config.ssid = saved.ssid = profiles[0]?.ssid ?? '';
+  updateWifiPasswordHint();
+}
 function wifiStatus(s) {
-  const ssid=s.wifiSavedSsid ?? saved.ssid;
-  const configured=s.wifiConfigured ?? !!ssid;
-  $('wifi-saved-state').textContent=configured?'保存済み：'+ssid+(s.wifiPasswordSet?'（パスワード登録済み）':'（パスワードなし）'):'Wi-Fi接続先：未設定';
+  if (!wifiSaving) acceptWifiProfiles(s.wifiProfiles);
+  const ssid = wifiProfiles[0]?.ssid ?? '';
+  const configured = wifiProfiles.length > 0;
+  setText('wifi-saved-state',wifiProfiles.length>1?'保存済み：'+wifiProfiles.length+'件':configured?'保存済み：'+ssid:'Wi-Fi接続先：未設定');
   $('wifi-saved-state').className='save-state '+(configured?'good':'');
   const state=s.wifiState || (s.wifiConnected?'connected':configured?'connecting':'unconfigured');
-  const descriptions={unconfigured:'ルーターへの接続先は未設定です。設定用Wi-Fiで操作できます。',connecting:'保存済みのWi-Fiへ接続中です…',getting_ip:'Wi-Fiに接続しました。IPアドレスを取得中です…',connected:'接続成功：'+(s.wifiConnectedSsid||ssid),failed:'ルーターに接続できていません。設定は保存されています。'+(s.wifiError||'SSID・パスワード・電波の状態を確認してください。')};
+  const attempt = s.wifiAttemptSsid ? '「'+s.wifiAttemptSsid+'」' : '保存済みのWi-Fi';
+  const descriptions={unconfigured:'ルーターへの接続先は未設定です。設定用Wi-Fiで操作できます。',connecting:attempt+'へ接続中です…',getting_ip:attempt+'に接続しました。IPアドレスを取得中です…',connected:'接続成功：'+(s.wifiConnectedSsid||ssid),failed:attempt+'に接続できませんでした。'+(s.wifiError||'SSID・パスワード・電波の状態を確認してください。')};
   setText('wifi-connection-state',descriptions[state]||'接続を確認しています…');
   $('wifi-connection-state').className='connection-state '+(state==='connected'?'good':state==='failed'?'error':'');
   $('wifi-status-wait').hidden = true;
@@ -966,11 +1242,14 @@ function wifiStatus(s) {
   const url=s.wifiLanUrl || (s.wifiConnected&&s.ip&&s.ip!=='0.0.0.0'?'http://'+s.ip+'/':'');
   $('wifi-lan-access').hidden=!url;
   if(url){$('wifi-lan-url').textContent=url;$('wifi-lan-url').href=url;$('wifi-lan-detail').textContent='PCを「'+(s.wifiConnectedSsid||ssid)+'」と同じネットワークにつなぎ、このURLをブラウザーで開いてください。'+(s.mdnsReady?' http://steering-sw.local/ も利用できます。':'');}
-  if(!wifiDirty&&!wifiSaving){
-    $('wifi-open-network').checked=configured&&!s.wifiPasswordSet;
-    $('wifi-password').placeholder=s.wifiPasswordSet?'登録済み（変更しない場合は入力不要）':'Wi-Fiパスワードを入力';
+  if (!wifiDirty && !wifiSaving) {
+    if (wifiEditSsid && !wifiProfile(wifiEditSsid)) {
+      wifiEditSsid = ssid;
+      resetWifiEditor(ssid);
+    }
+    $('wifi-open-network').checked = wifiProfile($('wifi-ssid').value)?.passwordSet === false;
+    feedback('wifi-feedback',configured?'保存済みの設定です。接続結果は上の表示をご確認ください。':'Wi-Fi設定を入力し、保存してください。',configured?'good':'');
   }
-  if(!wifiDirty&&!wifiSaving) feedback('wifi-feedback',configured?'保存済みの設定です。接続結果は上の表示をご確認ください。':'Wi-Fi設定を入力し、保存してください。',configured?'good':'');
 }
 function renderBle(s, statusReceived = true) {
   const ble = s?.ble;
@@ -1059,21 +1338,106 @@ async function requestFirmwareUpdate(version) {
     renderFirmware(currentStatus);
   }
 }
-async function saveWifi() {
-  if(wifiSaving) throw new Error('Wi-Fi設定を保存中です。');
-  const ssid=$('wifi-ssid').value, password=$('wifi-password').value, open=$('wifi-open-network').checked;
-  if(open&&password) throw new Error('パスワードを入力した場合は「パスワードなし」のチェックを外してください。');
-  const payload={ssid};if(password||open||!ssid)payload.password=open||!ssid?'':password;
-  wifiSaving=true;$('save-wifi').disabled=true;refreshDirty();
+function renderWifiNetworks(networks) {
+  const list = $('wifi-networks');
+  if (!networks.length) {
+    feedback('wifi-picker-status','周囲に2.4GHzのWi-Fiが見つかりませんでした。SSIDは手入力できます。');
+    return;
+  }
+  list.replaceChildren(...networks.map(({ssid, rssi, open}) => el('li',{},el('button',{
+    type:'button',class:'secondary',onclick:()=>{
+      if ($('wifi-ssid').value!==ssid) {
+        $('wifi-ssid').value = ssid;
+        $('wifi-password').value = '';
+        $('wifi-open-network').checked = open;
+        updateWifiPasswordHint();
+        touchWifi();
+      }
+      $('wifi-picker-dialog').close();
+    }
+  },el('strong',{},ssid),el('br'),el('span',{class:'muted'},`${rssi} dBm · ${open ? 'パスワードなし' : '保護あり'}`)))));
+  list.hidden = false;
+  feedback('wifi-picker-status',`${networks.length}件のWi-Fiが見つかりました。`);
+}
+async function openWifiPicker() {
+  const dialog = $('wifi-picker-dialog');
+  if (dialog.open) return;
+  const id = inputModeClient + '-' + (++wifiScanSequence);
+  const current = () => dialog.open && wifiPickerScan===id;
+  const deadline = performance.now() + 25000;
+  wifiPickerScan = id;
+  clearTimeout(pollTimer);
+  $('wifi-networks').hidden = true;
+  $('wifi-networks').replaceChildren();
+  feedback('wifi-picker-status','周囲のWi-Fiを検索しています…');
+  $('choose-wifi-ssid').focus();
+  dialog.showModal();
+  try {
+    while (polling && current() && performance.now()<deadline) await new Promise(resolve=>setTimeout(resolve,100));
+    let started = false;
+    while (current() && performance.now()<deadline) {
+      try {
+        if (!started) {
+          await api('wifi/scan?id='+id,'POST');
+          started = true;
+          await new Promise(resolve=>setTimeout(resolve,1500));
+        }
+        if (!current()) return;
+        const {state, networks} = await api('wifi/scan');
+        if (!current()) return;
+        if (state==='ready') { renderWifiNetworks(networks); return; }
+        started = state==='scanning';
+        setText('wifi-picker-status','周囲のWi-Fiを検索しています…');
+      } catch (error) {
+        if (!error.transport) throw error;
+        if (current()) setText('wifi-picker-status','本体の応答を待ちながら検索を続けています…');
+      }
+      if (current()) await new Promise(resolve=>setTimeout(resolve,700));
+    }
+    if (current()) feedback('wifi-picker-status','検索結果を受け取れませんでした。SSIDを手入力するか、開き直して再検索できます。','error');
+  } catch (error) {
+    if (current()) feedback('wifi-picker-status',error.message,'error');
+  } finally {
+    if (wifiPickerScan===id) {
+      wifiPickerScan = null;
+      void poll();
+    }
+  }
+}
+async function changeWifiSettings(method, payload, applied) {
+  if (wifiSaving) throw new Error('Wi-Fi設定を保存中です。');
+  wifiSaving = true;
+  refreshDirty();
   feedback('wifi-feedback','保存しています…');
-  try{
-    const result=await api('wifi','PUT',payload);
-    config.ssid=saved.ssid=ssid;
-    wifiDirty=$('wifi-ssid').value!==ssid||$('wifi-password').value!==password||$('wifi-open-network').checked!==open;
-    refreshDirty();feedback('wifi-feedback',wifiDirty?'送信した設定は保存済みです。その後の入力変更は未保存です。':'Wi-Fi設定を保存しました。接続成功かどうかは上の接続状態をご確認ください。','good');
+  try {
+    const result = await api('wifi',method,payload);
+    acceptWifiProfiles(result.wifiProfiles);
+    applied();
+    feedback('wifi-feedback',wifiDirty?'設定を保存しました。編集中の入力は未保存です。':result.message,'good');
     return result;
   }catch(error){feedback('wifi-feedback','保存を確認できませんでした：'+error.message,'error');throw error;}
-  finally{wifiSaving=false;$('save-wifi').disabled=false;refreshDirty();}
+  finally{wifiSaving=false;refreshDirty();}
+}
+function saveWifi() {
+  const ssid=$('wifi-ssid').value, password=$('wifi-password').value, open=$('wifi-open-network').checked;
+  if (open && password) throw new Error('パスワードを入力した場合は「パスワードなし」のチェックを外してください。');
+  const payload = {ssid};
+  if (password || open) payload.password = password;
+  return changeWifiSettings('PUT',payload,()=>{
+    wifiEditSsid = ssid;
+    wifiDirty = $('wifi-ssid').value!==ssid || $('wifi-password').value!==password || $('wifi-open-network').checked!==open;
+  });
+}
+async function deleteWifi(ssid) {
+  if (!confirm('「'+ssid+'」のWi-Fi設定を削除しますか？')) return;
+  const result = await changeWifiSettings('DELETE',{ssid},()=>{
+    if (wifiEditSsid === ssid) {
+      wifiEditSsid = saved.ssid;
+      if (!wifiDirty) resetWifiEditor(wifiEditSsid);
+    }
+  });
+  note(result.message);
+  await poll();
 }
 function renderInputMode() {
   const help = $('input-mode-help');
@@ -1198,13 +1562,13 @@ function monitorActive() { return activeTab==='settings' && liveMonitorVisible; 
 function wantsLiveReadings() { return !samplingPaused && (monitorActive() || ($('learn-dialog').open && !capturedReading)); }
 function schedulePoll(failed) {
   clearTimeout(pollTimer);
-  if (!csrf || document.hidden) return;
+  if (!csrf || document.hidden || wifiPickerScan) return;
   const interval = wantsLiveReadings() ? 125 : currentStatus?.busy ? 200 : 1000;
   const delay = failed ? 500 : Math.max(10,interval-(performance.now()-pollStartedAt));
   pollTimer = setTimeout(()=>poll(false),delay);
 }
 async function poll(force = true) {
-  if (!csrf || document.hidden) return;
+  if (!csrf || document.hidden || wifiPickerScan) return;
   if (polling) {
     if (force) lastStatusAt = -Infinity;
     return;
@@ -1219,7 +1583,7 @@ async function poll(force = true) {
       const query = monitorActive() && chartCursor !== null ? '?after='+chartCursor : '';
       const s = await api('readings'+query);
       if (document.hidden) return;
-      currentStatus = {...currentStatus, readings:s.readings, samples:s.samples, inputModePaused:s.inputModePaused};
+      currentStatus = {...currentStatus, readings:s.readings, powerMv:s.powerMv, samples:s.samples, inputModePaused:s.inputModePaused};
       acceptReadings(s);
       return;
     }
@@ -1231,7 +1595,7 @@ async function poll(force = true) {
     const query = params.toString();
     const s=await api(query ? 'status?'+query : 'status');
     if (document.hidden) return;
-    $('stop').hidden = s.busy !== true;
+    $('stop').hidden = $('stop-button-test').hidden = s.busy !== true;
     samplingPaused = !s.readings && !!s.firmware;
     if (samplingPaused) {
       clearTimeout(readingTimer);
@@ -1308,9 +1672,14 @@ window.addEventListener('pagehide', () => {
 });
 window.addEventListener('pageshow', () => {checkInputFocus();poll();});
 $('close-learn').addEventListener('click',()=> $('learn-dialog').close());
+$('button-dialog').addEventListener('cancel',event=>event.preventDefault());
+$('discard-button').addEventListener('click',()=>{if (!saving && buttonDraft) closeButton();});
+$('save-button').addEventListener('click',saveButtonDraft);
+$('delete-button').addEventListener('click',deleteButton);
 $('macro-dialog').addEventListener('cancel',event=>event.preventDefault());
 $('discard-macro').addEventListener('click',()=>{if (!saving && macroDraft) closeMacro();});
 $('save-macro').addEventListener('click',saveMacro);
+$('duplicate-macro').addEventListener('click',duplicateMacro);
 $('delete-macro').addEventListener('click',()=>{
   macroDeleting = !macroDeleting;
   updateMacroDeletion();
@@ -1341,6 +1710,7 @@ $('shortcut-feedback').addEventListener('keydown',event=>{
 $('apply-learn').addEventListener('click',applyLearning);
 $('learn-dialog').addEventListener('cancel',event=>{if (applyingCapture) event.preventDefault();});
 $('learn-dialog').addEventListener('close',()=>{
+  if ($('learn-dialog').open) return;
   learningButton = capturedReading = null;
   checkInputFocus();
 });
@@ -1354,49 +1724,44 @@ for(const button of document.querySelectorAll('nav button'))button.addEventListe
 });
 $('operation-log').addEventListener('toggle',()=>{if ($('operation-log').open) poll();});
 $('stop').addEventListener('click',()=>run(async()=>{note((await api('stop','POST')).message);await poll();}));
+$('stop-button-test').addEventListener('click',async()=>{
+  try { buttonFeedback((await api('stop','POST')).message); await poll(); }
+  catch (error) { buttonFeedback(error.message,'error'); }
+});
 $('add-button').addEventListener('click',()=>{
-  if (![0,1].some(channel=>channelHasSpace(channel))) {
+  const channel = [0,1].find(index=>channelHasSpace(index));
+  if (channel===undefined) {
     note('各系統16個まで登録できます。',true);
     return;
   }
   let number = 1;
   const names = new Set(config.buttons.map(button=>button.name.trim().normalize('NFKC')));
   while (names.has('ボタン'+number)) number++;
-  $('button-name-input').value = 'ボタン'+number;
-  $('button-name-input').setCustomValidity('');
-  $('button-name-dialog').showModal();
-  $('button-name-input').select();
-});
-$('cancel-button-name').addEventListener('click',()=> $('button-name-dialog').close());
-$('button-name-input').addEventListener('input',event=>event.target.setCustomValidity(''));
-$('button-name-form').addEventListener('submit',event=>{
-  event.preventDefault();
-  const input = $('button-name-input');
-  const name = input.value.trim();
-  if (!name || config.buttons.some(button=>button.name.trim().normalize('NFKC')===name.normalize('NFKC'))) {
-    input.setCustomValidity(name ? 'ほかのボタンと異なる名前を入力してください。' : 'ボタン名を入力してください。');
-    input.reportValidity();
-    return;
-  }
-  const channel = [0,1].find(index=>channelHasSpace(index));
-  if (channel===undefined) return;
-  const button = {id:'b'+Date.now().toString(36)+Math.random().toString(36).slice(2,6),
-    name,channel,center:null,tolerance:10,shortAction:'none',doubleAction:'none',longAction:'none'};
-  config.buttons.push(button);
-  $('button-name-dialog').close();
-  setDirty(); renderButtons();
-  document.querySelector('[data-button-id="'+button.id+'"] .learn-button').focus();
+  openButton({id:'b'+Date.now().toString(36)+Math.random().toString(36).slice(2,6),
+    name:'ボタン'+number,channel,center:null,tolerance:10,shortAction:'none',doubleAction:'none',longAction:'none'});
 });
 $('add-macro').addEventListener('click',()=>openMacro({
-  id:'m'+Date.now().toString(36),name:'新しい機能',steps:[{type:'wait',ms:500}],
+  id:newMacroId(),name:'新しい機能',steps:[{type:'wait',ms:500}],
 }));
 function touchWifi(){wifiDirty=true;refreshDirty();feedback('wifi-feedback','入力中：まだ保存していません。');}
+$('wifi-add').addEventListener('click',()=>selectWifiEditor(''));
+$('choose-wifi-ssid').addEventListener('click',openWifiPicker);
+$('close-wifi-picker').addEventListener('click',()=>$('wifi-picker-dialog').close());
+$('wifi-picker-dialog').addEventListener('close',()=>{
+  if ($('wifi-picker-dialog').open) return;
+  wifiPickerScan = null;
+  checkInputFocus();
+  void poll();
+});
 for(const id of ['wifi-ssid','wifi-password','wifi-open-network'])for(const event of ['input','change'])$(id).addEventListener(event,touchWifi);
+$('wifi-ssid').addEventListener('input',()=>{
+  $('wifi-open-network').checked = wifiProfile($('wifi-ssid').value)?.passwordSet === false;
+  updateWifiPasswordHint();
+});
 $('show-wifi-password').addEventListener('change',()=>{$('wifi-password').type=$('show-wifi-password').checked?'text':'password';});
 $('wifi-form').addEventListener('submit',event=>{event.preventDefault();run(async()=>{note((await saveWifi()).message);await poll();});});
 $('cancel-wifi').addEventListener('click',()=>{
-  wifiDirty=false;$('wifi-ssid').value=saved.ssid;$('wifi-password').value='';
-  $('wifi-open-network').checked=!!saved.ssid && currentStatus?.wifiPasswordSet === false;
+  resetWifiEditor(wifiEditSsid);
   feedback('wifi-feedback','入力した変更を取り消しました。');refreshDirty();
 });
 $('wifi-reconnect').addEventListener('click',()=>run(async()=>{note((await api('wifi/reconnect','POST')).message);await poll();}));
@@ -1417,7 +1782,7 @@ $('restore-file').addEventListener('change',event=>run(async()=>{
   const file=event.target.files[0];event.target.value='';if(!file)return;if(file.size>24576)throw new Error('JSONは24KB以内にしてください。');
   if(saving)throw new Error('設定の保存が終わってから読み込んでください。');
   if((dirty || previewingConfig)&&!confirm('編集中の内容を置き換えますか？'))return;
-  const data=JSON.parse(await file.text());if(data.version!==1||!Array.isArray(data.channels)||data.channels.length!==2||!Array.isArray(data.buttons)||data.buttons.length>32||!Array.isArray(data.macros)||data.macros.length>16||!data.timing||!data.acc)throw new Error('設定JSONの形式が不正です。');
+  const data=JSON.parse(await file.text());if(![1,saved.version].includes(data.version)||!Array.isArray(data.channels)||data.channels.length!==2||!Array.isArray(data.buttons)||data.buttons.length>32||!Array.isArray(data.macros)||data.macros.length>maxMacros||!data.timing||!data.acc)throw new Error('設定JSONの形式が不正です。');
   data.ssid=saved.ssid;data.outputEnabled=false;
   previewConfig(await api('validate','POST',data), 'JSONを読み込みました。キー送信はOFFに設定しています。');
 }));
@@ -1448,7 +1813,7 @@ $('cancel-preview').addEventListener('click',()=>{
 $('reboot').addEventListener('click',()=>run(async()=>{if(confirm('本体を再起動しますか？未保存の変更は失われます。'))note((await api('reboot','POST')).message);}));
 $('reconnect-ble').addEventListener('click',()=>run(async()=>{note((await api('ble/reconnect','POST')).message);await poll();}));
 $('forget-ble').addEventListener('click',()=>run(async()=>{if(confirm('BLEペアリング情報を削除して再起動しますか？接続先の端末側でもデバイス登録を解除してください。'))note((await api('ble/forget','POST')).message);}));
-$('reset').addEventListener('click',()=>run(async()=>{if(!confirm('入力・Wi-Fi・端末パスコードを初期化しますか？設定用APのパスワードとBLEペアリングは維持します。'))return;const result=await api('reset','POST',{confirm:'RESET'});note(result.message);await openWorkspace();}));
+$('reset').addEventListener('click',()=>run(async()=>{if(!confirm('入力・Wi-Fi設定を初期化しますか？設定用APのパスワードとBLEペアリングは維持します。'))return;const result=await api('reset','POST',{confirm:'RESET'});note(result.message);await openWorkspace();}));
 window.addEventListener('beforeunload',event=>{if(hasChanges()){event.preventDefault();event.returnValue='';}});
 if ('IntersectionObserver' in window) {
   new IntersectionObserver(([entry])=>{
@@ -1456,5 +1821,5 @@ if ('IntersectionObserver' in window) {
     if (liveMonitorVisible) poll(false);
   }).observe($('live-cards'));
 }
-window.addEventListener('resize',()=>{if (liveMonitorVisible && !document.hidden) for(let i=0;i<2;i++)drawChart(i);});
+window.addEventListener('resize',()=>{if (liveMonitorVisible && !document.hidden) for(let i=0;i<histories.length;i++)drawChart(i);});
 connectWorkspace();

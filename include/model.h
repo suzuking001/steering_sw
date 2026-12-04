@@ -8,7 +8,7 @@
 #include <vector>
 
 namespace sw {
-constexpr int kChannels = 2, kMaxButtons = 32, kVersion = 1;
+constexpr int kChannels = 2, kMaxButtons = 32, kMaxMacros = 22, kVersion = 2;
 constexpr int kIdle = -1, kUnknown = -2;
 constexpr size_t kMaxBleNameBytes = 29;
 struct BleSettings {
@@ -41,12 +41,13 @@ struct Config {
   Channel channels[kChannels];
   std::vector<Button> buttons;
   std::vector<Macro> macros, functions;
-  std::string functionOrder;
+  std::string buttonOrder, functionOrder;
   uint32_t debounceMs = 30, longMs = 800, doubleMs = 300;
   uint32_t repeatDelayMs = 450, repeatMs = 100, wakeDelayMs = 700;
   bool wakeSpace = true, accEnabled = false;
   int accThresholdMv = 1000;
   uint32_t accDebounceMs = 1000;
+  std::string powerOnAction = "none", powerOffAction = "none";
 };
 inline double resistance(double mv, double supplyMv, double pullup, bool saturated = false) {
   if (saturated || !std::isfinite(mv) || mv < 0 || supplyMv <= 0 ||
@@ -83,39 +84,40 @@ inline int classify(const Config& cfg, int ch, double value, int previous = kUnk
 inline bool isVolume(const std::string& a) { return a == "volume_up" || a == "volume_down"; }
 inline constexpr uint16_t kGlobeUsage = 0x29D;
 inline constexpr uint8_t kKeyS = 22;
+inline constexpr uint8_t kKeyEisu = 0x91; // Keyboard LANG2 on Apple JIS keyboards.
+inline constexpr uint8_t kAccLockKey = 33, kAccLockModifiers = 7;
+inline constexpr char kPowerLockAction[] = "power_lock";
 struct FunctionPreset {
   const char* id;
   const char* name;
   uint16_t usage = 0;
   uint8_t key = 0;
   bool globe = false;
+  uint8_t modifiers = 0;
 };
 inline constexpr FunctionPreset kFunctionPresets[] = {
   {"volume_up", "音量＋（連続）", 0xE9, 0}, {"volume_down", "音量－（連続）", 0xEA, 0},
-  {"play_pause", "再生／一時停止", 0xCD, 0}, {"mute", "消音", 0xE2, 0},
+  {"play_pause", "再生／一時停止", 0xCD, 0},
   {"next", "次の曲", 0xB5, 0}, {"previous", "前の曲", 0xB6, 0},
-  {"home", "ホーム", 0, 11}, {"switch_app", "アプリ切り替え", 0, 43},
-  {"siri_key", "Siriを起動", 0, kKeyS, true}, {"globe", "地球儀（🌐）", 0, 0, true},
-  {"passcode", "パスコード送信（長押し専用）", 0, 0},
 };
 inline const Macro* findMacro(const std::vector<Macro>& macros, std::string_view id) {
   for (const auto& m : macros) if (m.id == id) return &m;
   return nullptr;
 }
 inline bool validConsumerUsage(int usage) {
-  if (usage == 0xB7) return true; // Stop is available as a macro step.
+  if (usage == 0xB7 || usage == 0xE2) return true; // Stop and Mute are available as macro steps.
   for (const auto& preset : kFunctionPresets) if (usage && usage == preset.usage) return true;
   return false;
 }
 inline const Macro* findAction(const Config& cfg, std::string_view action) {
   if (action.substr(0, 6) == "macro:") return findMacro(cfg.macros, action.substr(6));
-  const auto* function = findMacro(cfg.functions, action);
-  return function ? function : findMacro(cfg.macros, action);
+  return findMacro(cfg.functions, action);
 }
 inline bool isAction(const Config& cfg, const std::string& a) {
-  if (a == "none" || findMacro(cfg.functions, a)) return true;
-  if (a.rfind("macro:", 0) == 0) return findAction(cfg, a);
-  return a == "maps" || a == "youtube" || a == "siri" || a == "lock" || a == "app_list";
+  return a == "none" || findAction(cfg, a);
+}
+inline bool isPowerAction(const Config& cfg, const std::string& a) {
+  return a == kPowerLockAction || isAction(cfg, a);
 }
 inline bool validId(const std::string& s) {
   if (s.empty() || s.size() > 24) return false;
@@ -123,7 +125,7 @@ inline bool validId(const std::string& s) {
                          (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
   return true;
 }
-inline const char* validateMacroSteps(const std::vector<Step>& steps, uint32_t passcodeDuration = 0) {
+inline const char* validateMacroSteps(const std::vector<Step>& steps) {
   if (steps.empty() || steps.size() > 32) return "マクロの形式が不正です";
   uint32_t total = 0;
   for (const auto& s : steps) {
@@ -132,7 +134,8 @@ inline const char* validateMacroSteps(const std::vector<Step>& steps, uint32_t p
       total += s.ms;
     } else if (s.type == "chord") {
       const bool modifierOnly = s.key == 0 && (s.modifiers > 0 || s.globe);
-      if ((!modifierOnly && (s.key < 4 || s.key > 115)) || s.modifiers < 0 || s.modifiers > 255)
+      const bool validKey = (s.key >= 4 && s.key <= 115) || s.key == kKeyEisu;
+      if ((!modifierOnly && !validKey) || s.modifiers < 0 || s.modifiers > 255)
         return "HIDキーコードまたは修飾キーが不正です";
       total += 60;
     } else if (s.type == "media") {
@@ -142,9 +145,6 @@ inline const char* validateMacroSteps(const std::vector<Step>& steps, uint32_t p
       if (s.text.empty() || s.text.size() > 128) return "文字列は1〜128文字にしてください";
       for (unsigned char ch : s.text) if (ch < 32 || ch > 126) return "文字列入力は半角英数・ASCII記号に対応します";
       total += s.text.size() * 60;
-    } else if (s.type == "passcode" && passcodeDuration) {
-      total += passcodeDuration;
-      passcodeDuration = 0;
     } else return "未対応のマクロステップです";
   }
   if (total > 30000) return "マクロの合計実行時間は30秒以内にしてください";
@@ -172,13 +172,12 @@ inline std::string validate(const Config& c) {
         !std::isfinite(ch.hysteresis) || ch.hysteresis < 0 || ch.hysteresis > limit / 4)
       return "回路定数・未押下範囲・ヒステリシスが不正です";
   }
-  if (c.buttons.size() > kMaxButtons || c.macros.size() > 16) return "ボタンまたはマクロの登録数が上限を超えています";
+  if (c.buttons.size() > kMaxButtons || c.macros.size() > kMaxMacros) return "ボタンまたはマクロの登録数が上限を超えています";
   if (c.functions.size() != std::size(kFunctionPresets)) return "機能プリセットのIDが不正です";
   for (const auto& preset : kFunctionPresets) {
     const auto* function = findMacro(c.functions, preset.id);
     if (!function || function->name.empty() || function->name.size() > 96) return "機能プリセットが不正です";
-    const auto duration = function->id == "passcode" ? c.wakeDelayMs + (12 + c.wakeSpace) * 60 : 0;
-    if (const auto* error = validateMacroSteps(function->steps, duration)) return error;
+    if (const auto* error = validateMacroSteps(function->steps)) return error;
   }
   for (size_t i = 0; i < c.macros.size(); ++i) {
     const auto& m = c.macros[i];
@@ -186,6 +185,7 @@ inline std::string validate(const Config& c) {
     for (size_t j = 0; j < i; ++j) if (m.id == c.macros[j].id) return "マクロIDが重複しています";
     if (const auto* error = validateMacroSteps(m.steps)) return error;
   }
+  if (!isPowerAction(c, c.powerOnAction) || !isPowerAction(c, c.powerOffAction)) return "電源ON/OFFの機能の参照先がありません";
   int counts[kChannels] = {};
   for (size_t i = 0; i < c.buttons.size(); ++i) {
     const auto& b = c.buttons[i];
@@ -196,7 +196,6 @@ inline std::string validate(const Config& c) {
     if (!std::isfinite(b.center) || b.center < 0 || b.center > limit || !std::isfinite(b.tolerance) || b.tolerance <= 0 || b.tolerance > limit)
       return "ボタン中心値または許容幅が範囲外です";
     if (!isAction(c, b.shortAction) || !isAction(c, b.doubleAction) || !isAction(c, b.longAction)) return "操作の参照先がありません";
-    if (b.shortAction == "passcode" || b.doubleAction == "passcode") return "パスコードは長押しにのみ割り当てできます";
     if (isVolume(b.shortAction) && (b.doubleAction != "none" || b.longAction != "none")) return "音量ボタンのダブル・長押しは未割り当てにしてください";
     if (overlap(b.center, b.tolerance, ch.idleCenter, ch.idleTolerance)) return "未押下範囲とボタンの判定範囲が重複しています: " + b.name;
     for (size_t j = 0; j < i; ++j) {
@@ -267,26 +266,25 @@ class GestureEngine {
     }
   }
 };
-class PasscodeGate {
-  bool used_ = false;
-  uint32_t last_ = 0;
+enum class PowerEvent { None, On, Off };
+class PowerDetector {
+  bool on_ = false, tracking_ = false;
+  uint32_t transitionAt_ = 0;
  public:
-  bool allow(uint32_t now, Gesture gesture) {
-    if (gesture != Gesture::Long || (used_ && uint32_t(now - last_) < 10000)) return false;
-    used_ = true; last_ = now; return true;
+  static bool high(int mv, int threshold) { return mv >= threshold + 100; }
+  void synchronize(int mv, int threshold) {
+    if (high(mv, threshold)) on_ = true;
+    else if (mv >= 0 && mv < threshold) on_ = false;
+    tracking_ = false;
   }
-};
-class AccDetector {
-  bool seenHigh_ = false, tracking_ = false, sent_ = false;
-  uint32_t lowAt_ = 0;
- public:
-  void reset() { *this = AccDetector(); }
-  bool update(uint32_t now, int mv, int threshold, uint32_t debounce) {
-    if (mv >= threshold + 100) { seenHigh_ = true; tracking_ = sent_ = false; return false; }
-    if (mv >= threshold || !seenHigh_) { tracking_ = false; return false; }
-    if (!tracking_) { tracking_ = true; lowAt_ = now; }
-    if (!sent_ && uint32_t(now - lowAt_) >= debounce) { sent_ = true; return true; }
-    return false;
+  PowerEvent update(uint32_t now, int mv, int threshold, uint32_t onDebounce, uint32_t offDebounce) {
+    const bool transitioning = mv >= 0 && (on_ ? mv < threshold : high(mv, threshold));
+    if (!transitioning) { tracking_ = false; return PowerEvent::None; }
+    if (!tracking_) { tracking_ = true; transitionAt_ = now; }
+    if (uint32_t(now - transitionAt_) < (on_ ? offDebounce : onDebounce)) return PowerEvent::None;
+    on_ = !on_;
+    tracking_ = false;
+    return on_ ? PowerEvent::On : PowerEvent::Off;
   }
 };
 } // namespace sw
