@@ -508,6 +508,8 @@ function channelHasSpace(channel, except) {
   return config.buttons.filter(button=>button.id !== except?.id && button.channel===channel).length < 16;
 }
 const macroAction = id => 'macro:'+id;
+const buttonPresses = [['shortAction','短押し'],['doubleAction','ダブルクリック'],['longAction','長押し']];
+const powerLockOption = ['power_lock','画面ロック（標準）'];
 function actionOptions() {
   return [['none','未割り当て'],...config.functions.map(m=>[m.id,m.name]),
     ...config.macros.map(m=>[macroAction(m.id),m.name])];
@@ -552,10 +554,21 @@ async function sendTest(payload) {
     testPending = false;
   }
 }
+function buttonSummary(button, actionNames) {
+  const unassigned = actionNames.get('none');
+  if (button.power) return actionNames.get(config.powerActions[button.power]) ?? unassigned;
+
+  const actions = buttonPresses.filter(([key])=>button[key]!=='none' && actionNames.has(button[key]));
+  const assigned = actions.map(([key,label])=>`${label} ${actionNames.get(button[key])}`).join(' · ');
+  return assigned || unassigned;
+}
 function renderButtons() {
-  const rows = new Map([...config.buttons,...powerButtons].map(button=>[button.id,assignmentRow(button.id,button.name,{
-    'data-button-id':button.id,onclick:()=>openButton(button)
-  })]));
+  const actionNames = new Map([...actionOptions(),powerLockOption]);
+  const rows = new Map([...config.buttons,...powerButtons].map(button=>[
+    button.id,assignmentRow(button.id,button.name,buttonSummary(button,actionNames),{
+      'data-button-id':button.id,onclick:()=>openButton(button)
+    })
+  ]));
   renderAssignmentOrder($('button-list'),rows,config.buttonOrder);
 }
 function hasButtonEdits() {
@@ -620,6 +633,7 @@ async function saveButtonDraft() {
     try {
       if (!previewingConfig) note((await saveConfig({powerActions:{...saved.powerActions,[power]:action}})).message);
       config.powerActions[power] = action;
+      renderButtons();
       closeButton();
       refreshDirty();
     } catch (error) { buttonFeedback(error.message, 'error'); }
@@ -655,7 +669,7 @@ function renderPowerButtonEditor() {
   const button = buttonDraft;
   const test = el('button',{type:'button',class:'secondary',disabled:button.action==='none',
     onclick:()=>testAction(button.action)},'テスト');
-  const options = [...actionOptions(),['power_lock','画面ロック（標準）']];
+  const options = [...actionOptions(),powerLockOption];
   const action = selectField(button.name+'時に実行する機能',options,button.action,value=>{
     button.action = value;
     test.disabled = value === 'none';
@@ -693,7 +707,7 @@ function renderButtonEditor() {
     }
   };
   const options = actionOptions();
-  for (const [key,label] of [['shortAction','短押し'],['doubleAction','ダブルクリック'],['longAction','長押し']]) {
+  for (const [key,label] of buttonPresses) {
     const action = selectField(label,options,button[key],value=>{
       button[key] = value;
       if (key === 'shortAction' && volumeRepeats()) button.doubleAction = button.longAction = 'none';
@@ -735,6 +749,8 @@ const extraShortcutRows = [
 ];
 const shortcutLabels = new Map([...shortcutRows,...extraShortcutRows].flat());
 shortcutLabels.set(42,'Backspace');
+const mediaKeys = [[233,'音量＋'],[234,'音量－'],[226,'消音'],[205,'再生／一時停止'],[181,'次の曲'],[182,'前の曲'],[183,'停止']];
+const mediaKeyNames = new Map(mediaKeys);
 let shortcutDraft, applyShortcut, shortcutTimer, shortcutListening = false;
 function validShortcut({key,modifiers,globe}) {
   return key===0 ? modifiers>0 || globe : shortcutLabels.has(key);
@@ -834,20 +850,31 @@ function clearPowerMacroReference(actions, id) {
   const reference = macroAction(id);
   return {on:actions.on===reference?'none':actions.on,off:actions.off===reference?'none':actions.off};
 }
-function assignmentRow(id, name, attrs) {
+function assignmentRow(id, name, summary, attrs) {
   return el('li',{'data-order-id':id,draggable:'true'},el('button',{
     type:'button',class:'secondary','aria-haspopup':'dialog',...attrs
-  },name));
+  },el('strong',{},name),el('span',{class:'muted'},summary)));
 }
 function renderAssignmentOrder(list, rows, storedOrder) {
   const order = new Set([...storedOrder.split(','),...rows.keys()]);
   list.replaceChildren(...[...order].map(id=>rows.get(id)).filter(Boolean));
 }
+function macroStepSummary(step) {
+  switch (step.type) {
+    case 'chord': return shortcutDisplay(step);
+    case 'media': return mediaKeyNames.get(step.usage) ?? 'メディアキー';
+    case 'wait': return `待機 ${step.ms} ms`;
+    case 'text': return `文字列（${step.text.length}文字）`;
+  }
+}
 function renderMacros() {
+  const previewSteps = 3;
   const rows = new Map();
   for (const group of ['functions','macros']) for (const m of config[group]) {
     const action = group==='macros' ? macroAction(m.id) : m.id;
-    rows.set(action,assignmentRow(action,m.name,{
+    const steps = m.steps.slice(0,previewSteps).map(macroStepSummary);
+    if (m.steps.length>previewSteps) steps.push(`ほか${m.steps.length-previewSteps}ステップ`);
+    rows.set(action,assignmentRow(action,m.name,steps.join(' → '),{
       'data-macro-id':m.id,'data-group':group,onclick:()=>openMacro(m,group)
     }));
   }
@@ -1102,7 +1129,7 @@ function renderMacroEditor() {
         fields.append(advanced);
       }
     }
-    if(operation==='media')fields.append(selectField('送信キー',[[233,'音量＋'],[234,'音量－'],[226,'消音'],[205,'再生／一時停止'],[181,'次の曲'],[182,'前の曲'],[183,'停止']],s.usage,value=>{s.usage=Number(value);}));
+    if(operation==='media')fields.append(selectField('送信キー',mediaKeys,s.usage,value=>{s.usage=Number(value);}));
     if(s.type==='text') { const f=field('入力文字列（ASCII）',s,'text','text',{maxlength:128});f.classList.add('wide');fields.append(f); }
     if(s.type==='wait')fields.append(field('待機時間 ms',s,'ms','number',{min:0,max:10000,step:1}));
     const tools=el('div',{class:'step-toolbar'},el('button',{class:'secondary',disabled:index===0,onclick:()=>{[m.steps[index-1],m.steps[index]]=[m.steps[index],m.steps[index-1]];renderMacroEditor();}},'↑'),

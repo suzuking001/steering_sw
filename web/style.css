@@ -184,13 +184,13 @@ dialog::backdrop {
 @media (max-width: 520px) {
   .settings-list { grid-template-columns: minmax(0, 1fr); }
 }
-.settings-list button {
+.summary-list button {
   display: grid;
   align-content: start;
   gap: 3px;
   height: 100%;
 }
-.settings-list button .muted { font-weight: 400; }
+.summary-list button .muted { font-weight: 400; }
 #wifi-networks {
   grid-template-columns: minmax(0, 1fr);
   max-height: 45vh;

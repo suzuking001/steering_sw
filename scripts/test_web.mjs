@@ -1,32 +1,38 @@
-// Offline browser integration test. The HTTP fixture uses the production C++
+// Offline browser integration test and local preview. The HTTP fixture uses the production C++
 // JSON codec; ESP32 networking, NVS and the real BLE transport still need hardware.
 import http from 'node:http';
 import {readFile,writeFile,mkdir,mkdtemp,rm} from 'node:fs/promises';
 import {spawn,execFileSync} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import {resolve,join} from 'node:path';
 import {once} from 'node:events';
 import assert from 'node:assert/strict';
 import {gunzipSync} from 'node:zlib';
 const root=resolve(import.meta.dirname,'..'), binary=join(root,'.pio/native-tests/test_main');
+const preview=process.argv.includes('--preview');
+const previewPort=4173;
+const previewHost=`127.0.0.1:${previewPort}`;
+const previewURL=`http://${previewHost}/`;
 const factoryConfig=()=>JSON.parse(execFileSync(binary,['--fixture'],{encoding:'utf8'}));
 const fixture=()=>({...factoryConfig(),macros:[
   ['maps','地図',30,7],['youtube','動画',31,7],['siri','Siri',32,7],
   ['siri_key','地球儀＋S',22,0,true],['globe','地球儀',0,0,true],['eisu','英数',145,0],
 ].map(([id,name,key,modifiers,globe])=>({id,name,steps:[{type:'chord',key,modifiers,...(globe&&{globe})}]}))});
 const embeddedAssets = new Map();
-if (process.argv.includes('--embedded')) {
+if (!preview && process.argv.includes('--embedded')) {
   const header = await readFile(join(root,'.pio/build/esp32dev/generated/web_assets.h'),'utf8');
   for (const [file,symbol] of [['index.html','web_index'],['app.js','web_js'],['style.css','web_css']]) {
     const bytes = header.match(new RegExp(symbol+'\\[\\] PROGMEM = \\{([\\d,]+)\\}'))[1];
     embeddedAssets.set(file,gunzipSync(Buffer.from(bytes.split(',').map(Number))));
   }
 }
-let fixtureCsrf='fixture-csrf',inputModePaused=false,delayInputMode=false,delayInputResume=false;
+let fixtureCsrf=preview?randomUUID():'fixture-csrf',inputModePaused=false,delayInputMode=false,delayInputResume=false;
 let pausedTestRequests=0;
 const inputModeRequests=[];
 let wifiState='unconfigured',wifiError='',wifiAttempts=0,rejectNextWifiSave=false;
 let wifiProfiles=[],wifiConnectedSsid='';
+let previewWifiReadyAt=0,previewBleReadyAt=0;
 let wifiScanReadyAt=0,wifiScanDropAck=false,wifiScanStallResult=false,lastWifiScanId='',wifiScanRuns=0;
 const wifiScanRequests=[];
 const wifiScanNetworks=[{ssid:'TestHome24',rssi:-42,open:false},{ssid:'車内 <Wi-Fi> & "SSID"',rssi:-69,open:true}];
@@ -48,6 +54,16 @@ const firmwareRequests=[];
 const statusRequests=[], statusHistoryRequests=[], readingRequests=[];
 const errors=[];let checks=0;
 function check(condition,message){assert.ok(condition,message);checks++;console.log('PASS '+message);}
+function updatePreviewConnections(){
+  if(previewWifiReadyAt && Date.now()>=previewWifiReadyAt){
+    previewWifiReadyAt=0;
+    if(wifiState==='connecting')wifiState='connected';
+  }
+  if(previewBleReadyAt && Date.now()>=previewBleReadyAt){
+    previewBleReadyAt=0;
+    bleAttached=true;
+  }
+}
 function readingFrame(after=null){
   const uptimeMs=Math.floor(performance.now()-deviceBootAt);
   const sampleAtMs=frozenSampleAt ?? Math.floor(uptimeMs/5)*5;
@@ -74,14 +90,21 @@ const csp="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 
 const server=http.createServer(async(req,res)=>{
   const reply=(code,value)=>{res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(value));};
   try {
-    if(!req.url.startsWith('/api/')){
-      const file={'/':'index.html','/app.js':'app.js','/style.css':'style.css'}[req.url];
+    if(preview && req.headers.host!==previewHost && req.headers.host!==`localhost:${previewPort}`){
+      reply(403,{error:'プレビューはこのPCから開いてください'});return;
+    }
+    const requestURL=new URL(req.url,'http://localhost');
+    if(!requestURL.pathname.startsWith('/api/')){
+      const file={'/':'index.html','/app.js':'app.js','/style.css':'style.css'}[requestURL.pathname];
       if(!file){res.writeHead(404);res.end();return;}
-      res.writeHead(200,{'Content-Type':file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':'text/html; charset=utf-8','Content-Security-Policy':csp});res.end(embeddedAssets.get(file) ?? await readFile(join(root,'web',file)));return;
+      const content=embeddedAssets.get(file) ?? await readFile(join(root,'web',file));
+      const type=file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':'text/html';
+      res.writeHead(200,{'Content-Type':`${type}; charset=utf-8`,'Content-Security-Policy':csp,'Cache-Control':'no-store'});
+      res.end(preview && file==='index.html' ? content.toString('utf8').replace('<title>','<title>ローカルプレビュー｜') : content);
+      return;
     }
     let raw='';for await(const part of req)raw+=part;
     const body=raw?JSON.parse(raw):{};
-    const requestURL=new URL(req.url,'http://localhost');
     const path=requestURL.pathname.slice(5);
     if(req.method!=='GET'&&req.headers['x-csrf-token']!==fixtureCsrf){reply(403,{error:'CSRF'});return;}
     if(path==='session'){reply(200,{csrf:fixtureCsrf});return;}
@@ -92,6 +115,7 @@ const server=http.createServer(async(req,res)=>{
       reply(200,readingFrame(after));return;
     }
     if(path==='status'){
+      if(preview)updatePreviewConnections();
       const includeLogs=requestURL.searchParams.get('logs')!=='0';
       const after=requestURL.searchParams.get('after');
       statusRequests.push(includeLogs);
@@ -108,9 +132,11 @@ const server=http.createServer(async(req,res)=>{
         protocolMode:bleProtocol,reportMapRead:bleMapRead,disconnectReason:bleDisconnectReason,securityError:bleSecurityError,bonds:1,
         advertisingIntervalMs:!paused&&!connected?20:undefined,automaticReconnects:1,serviceRefreshes:1,serviceRefreshConfirmations:0,
         automaticRetryUsed:true,automaticRetryExhausted:bleRetryExhausted};
+      const wifiLanUrl=wifiState==='connected'?(preview?previewURL:'http://192.168.0.45/') : '';
+      const logMessage=preview?'ローカルプレビュー：測定値と接続状態はサンプルです':'Webテスト：実機のBLE・NVSは未検証';
       reply(200,{...readingFrame(after),outputEnabled:state.outputEnabled,bleConnected:connected,bleReady:ble.keyboardReady||ble.mediaReady,bleSuspended:paused,ble,busy:macroBusy,accMv:2000,
         firmware,learning:{active:!!learning&&!done,done:!!done,channel:learning?.channel||0,count:400,error:'',remainingMs:done?0:200,center:3895,minimum:3890,maximum:3900,tolerance:15},
-        wifiProfiles,wifiConfigured:!!state.ssid,wifiSavedSsid:state.ssid,wifiPasswordSet:wifiProfiles[0]?.passwordSet??false,wifiState,wifiError,wifiAttempts,wifiDisconnectCount,wifiLastDisconnectReason,wifiConnectedSsid:wifiState==='connected'?wifiConnectedSsid||state.ssid:'',wifiConnected:wifiState==='connected',ip:wifiState==='connected'?'192.168.0.45':'0.0.0.0',wifiLanUrl:wifiState==='connected'?'http://192.168.0.45/':'',mdnsReady:wifiState==='connected',rssi:-45,apActive:true,apName:'SteeringSW-test',apIp:'192.168.4.1',freeHeap:140000,logs:includeLogs?[{at:100,message:'Webテスト：実機のBLE・NVSは未検証'}]:undefined});return;
+        wifiProfiles,wifiConfigured:!!state.ssid,wifiSavedSsid:state.ssid,wifiPasswordSet:wifiProfiles[0]?.passwordSet??false,wifiState,wifiError,wifiAttempts,wifiDisconnectCount,wifiLastDisconnectReason,wifiConnectedSsid:wifiState==='connected'?wifiConnectedSsid||state.ssid:'',wifiConnected:wifiState==='connected',ip:wifiState==='connected'?'192.168.0.45':'0.0.0.0',wifiLanUrl,mdnsReady:!preview&&wifiState==='connected',rssi:-45,apActive:true,apName:'SteeringSW-test',apIp:'192.168.4.1',freeHeap:140000,logs:includeLogs?[{at:100,message:logMessage}]:undefined});return;
     }
     if(path==='config'&&req.method==='GET'||path==='backup'){reply(200,state);return;}
     if(path==='defaults'){const data=factoryConfig();data.ssid=state.ssid;reply(200,data);return;}
@@ -146,6 +172,9 @@ const server=http.createServer(async(req,res)=>{
       }
       testedActions.push(body.action);reply(200,{message:'テストを開始しました'});return;
     }
+    if(preview && (path==='firmware/check' || path==='firmware/install')){
+      reply(409,{error:'ファームウェアの更新にはESP32が必要です'});return;
+    }
     if(path==='firmware/check'){
       if(wifiState!=='connected'){reply(409,{error:'更新できません'});return;}
       firmwareRequests.push(path);firmware.stage='checking';reply(202,{message:'更新確認を開始'});return;
@@ -163,6 +192,7 @@ const server=http.createServer(async(req,res)=>{
     }
     if(path==='ble/reconnect'){
       if(!state.ble.enabled){reply(409,{error:'Bluetoothを有効にしてください'});return;}
+      if(preview)previewBleReadyAt=Date.now()+1000;
       bleReconnectRequests++;bleAttached=false;reply(200,{message:'Bluetoothの再接続を待っています'});return;
     }
     if(path==='wifi'){
@@ -174,12 +204,19 @@ const server=http.createServer(async(req,res)=>{
         if(profile) profile.passwordSet=!!body.password;
         else wifiProfiles.push({ssid:body.ssid,passwordSet:!!body.password});
       }else if(!profile){reply(400,{error:'新しいWi-Fiのパスワードを入力してください'});return;}
-      if(req.method==='PUT') savedWifiRequests.push(body);
+      if(!preview && req.method==='PUT') savedWifiRequests.push(body);
       state.ssid=wifiProfiles[0]?.ssid??'';
       wifiState=state.ssid?'connecting':'unconfigured';wifiAttempts=1;
+      if(preview)previewWifiReadyAt=state.ssid?Date.now()+1000:0;
       reply(200,{message:'Wi-Fi設定保存',wifiProfiles});return;
     }
-    if(path==='wifi/reconnect'){wifiState='connecting';wifiAttempts++;reply(200,{message:'再接続を開始しました'});return;}
+    if(path==='wifi/reconnect'){
+      if(preview){
+        if(!wifiProfiles.length){reply(409,{error:'Wi-Fi接続先を登録してください'});return;}
+        previewWifiReadyAt=Date.now()+1000;
+      }
+      wifiState='connecting';wifiAttempts++;reply(200,{message:'再接続を開始しました'});return;
+    }
     if(path==='wifi/scan'){
       if(req.method==='POST'){
         const id=requestURL.searchParams.get('id');
@@ -200,7 +237,13 @@ const server=http.createServer(async(req,res)=>{
     reply(404,{error:'unknown endpoint'});
   }catch(error){errors.push(error.stack);reply(500,{error:String(error)});}
 });
-server.listen(0,'127.0.0.1');await once(server,'listening');
+server.listen(preview?previewPort:0,'127.0.0.1');await once(server,'listening');
+if(preview){
+  console.log(`ローカルプレビュー ${previewURL}`);
+  console.log('Webファイルの変更はブラウザーを再読み込みすると反映されます。終了は Ctrl+C。');
+  await once(server,'close');
+  process.exit(0);
+}
 const url='http://127.0.0.1:'+server.address().port;
 const output=join(root,'.pio/ui-tests');await mkdir(output,{recursive:true});
 const profile=await mkdtemp(join(tmpdir(),'steering-browser-'));
@@ -283,9 +326,13 @@ try{
   check(await evaluate(`{
     const rows = [...document.querySelectorAll('#button-list button')];
     const names = [...config.buttons.map(button=>button.name),'電源ON','電源OFF'];
-    rows.length===11 && rows.every((row,i)=>row.textContent===names[i] && !row.children.length && row.getAttribute('aria-haspopup')==='dialog') &&
+    rows.length===11 && rows.every((row,i)=>row.querySelector('strong').textContent===names[i] && row.getAttribute('aria-haspopup')==='dialog') &&
+    rows.every(row=>row.querySelectorAll('.muted').length===1) &&
+    rows[0].querySelector('.muted').textContent==='未割り当て' &&
+    rows[4].querySelector('.muted:last-child').textContent==='短押し 音量＋（連続）' &&
+    rows.slice(-2).every(row=>row.querySelector('.muted').textContent==='未割り当て') &&
     !document.querySelector('#tab-buttons select, #tab-buttons input') && !document.getElementById('button-dialog').open;
-  }`),'button assignment displays only names and keeps the detail editor closed');
+  }`),'button cards show only assigned actions or the unassigned state before opening details');
   check(await evaluate(`openButtonRow('mode');document.getElementById('button-dialog').open &&
     [...document.querySelectorAll('#macro-list li')].map(row=>row.dataset.orderId).join(',')==='volume_up,volume_down,play_pause,next,previous' &&
     [...document.querySelector('#button-fields select').options].map(option=>option.value).join(',')==='none,volume_up,volume_down,play_pause,next,previous'`),
@@ -310,8 +357,10 @@ try{
   await evaluate(`selectPowerAction('power_lock');document.getElementById('save-button').click();`);
   await wait('!document.getElementById("button-dialog").open && saved.powerActions.off==="power_lock"');
   check(state.powerActions.on==='next' && state.powerActions.off==='power_lock' &&
-    await evaluate(`document.activeElement.dataset.buttonId==='power:off' && !hasChanges()`),
-    'saving either power action keeps the other assignment and restores focus to its row');
+    await evaluate(`document.activeElement.dataset.buttonId==='power:off' && !hasChanges() &&
+      document.activeElement.querySelector('.muted').textContent==='画面ロック（標準）' &&
+      document.querySelector('[data-button-id="power:on"] .muted').textContent==='次の曲'`),
+    'saving a power action updates its summary, keeps the other assignment and restores focus');
   assert.deepEqual(state.buttons, physicalButtonsAtStart);
   check(await evaluate('activeTab==="buttons" && document.querySelectorAll("nav [data-tab]").length===3'),'opens directly to button assignments with three tabs');
   check(await evaluate('!document.querySelector("footer, #save, #discard")'),'there is no fixed global save bar');
@@ -581,8 +630,10 @@ try{
     document.getElementById('save-button').click();
   `);
   await wait('!document.getElementById("button-dialog").open && !dirty');
-  check(state.buttons[9].name==='追加したボタン' && state.buttons[9].center===180 && state.buttons[9].tolerance===12 && state.buttons[9].shortAction==='play_pause',
-    'the learned button can be edited and saved with its action');
+  check(state.buttons[9].name==='追加したボタン' && state.buttons[9].center===180 && state.buttons[9].tolerance===12 && state.buttons[9].shortAction==='play_pause' &&
+    await evaluate(`document.querySelector('#button-list [data-button-id="'+newButtonId+'"] .muted').textContent===
+      '短押し 再生／一時停止 · ダブルクリック 次の曲 · 長押し 前の曲'`),
+    'saving a learned button stores calibration and shows all three actions in the card');
   await evaluate(`openButtonRow(newButtonId);document.getElementById('delete-button').click();`);
   await wait('!document.getElementById("button-dialog").open && !config.buttons.some(button=>button.id===newButtonId) && !dirty');
   check(state.buttons.length===9,'confirmed deletion immediately removes the saved button');
@@ -591,8 +642,10 @@ try{
     unit.value='adc';unit.dispatchEvent(new Event('change'));
     document.getElementById('close-settings').click();`);
   await wait('config.channels[0].mode==="adc"');
-  await evaluate(`document.querySelector('[data-tab="buttons"]').click();openButtonRow(config.buttons[0].id);
-    fill('#button-fields','中心値',700);document.getElementById('save-button').click();`);
+  await evaluate(`document.querySelector('[data-tab="buttons"]').click();`);
+  check(await evaluate(`document.querySelector('#button-list [data-button-id="call"] .muted').textContent==='未割り当て'`),
+    'an input unit change leaves the assignment summary focused on the action');
+  await evaluate(`openButtonRow(config.buttons[0].id);fill('#button-fields','中心値',700);document.getElementById('save-button').click();`);
   await wait('!document.getElementById("button-dialog").open');
   check(state.buttons[0].center===referenceCenter && await evaluate('config.buttons[0].center===700 && dirty'),
     'a button recalibrated in a new input unit stays staged for the input-settings save');
@@ -636,12 +689,14 @@ try{
     'idle values can be saved without pausing Bluetooth');
   await evaluate(`document.getElementById('close-settings').click();document.querySelector('[data-tab="macros"]').click();`);
   check(await evaluate(`document.querySelector('[data-tab="macros"]').textContent==='機能割当' &&
-    [...document.querySelectorAll('#macro-list button')].every((row,i)=>row.textContent===[...config.functions,...config.macros][i].name && !row.children.length) &&
-    !document.querySelector('#tab-macros .step')`), 'feature assignments list only function names');
+    [...document.querySelectorAll('#macro-list button')].every((row,i)=>row.querySelector('strong').textContent===[...config.functions,...config.macros][i].name) &&
+    document.querySelector('#macro-list [data-macro-id="volume_up"] .muted').textContent==='音量＋' &&
+    document.querySelector('#macro-list [data-macro-id="youtube"] .muted').textContent==='Control＋Option＋Shift＋2' &&
+    !document.querySelector('#tab-macros .step')`), 'feature cards show the media key or shortcut before opening details');
   check(await evaluate(`document.querySelector('[data-tab="buttons"]').click();openButtonRow('mode');
     const choices=document.querySelector('#button-fields .button-actions > :last-child select');
     [...choices.options].filter(option=>option.value!=='none').every(option=>
-      [...document.querySelectorAll('#macro-list li')].some(row=>row.dataset.orderId===option.value&&row.textContent===option.textContent))`),
+      [...document.querySelectorAll('#macro-list li')].some(row=>row.dataset.orderId===option.value&&row.querySelector('strong').textContent===option.textContent))`),
     'all choices in button assignments have a corresponding feature editor');
   await evaluate(`document.getElementById('discard-button').click();document.querySelector('[data-tab="macros"]').click()`);
   check(await evaluate(`globalThis.openFeature=id=>document.querySelector('#macro-list [data-macro-id="'+id+'"]').click();
@@ -695,8 +750,10 @@ try{
   check(state.functions[0].steps[0].usage===226 && state.buttons.find(button=>button.id==='plus').shortAction==='volume_up' &&
     await evaluate(`document.querySelector('[data-tab="buttons"]').click();openButtonRow('plus');
       document.querySelector('#button-fields .button-actions select').selectedOptions[0].textContent==='音量調整' &&
+      document.querySelector('#button-list [data-button-id="plus"] .muted:last-child').textContent==='短押し 音量調整' &&
+      document.querySelector('#macro-list [data-macro-id="volume_up"] .muted').textContent==='消音' &&
       [...document.querySelectorAll('#button-fields .button-actions select')].slice(1).every(select=>select.disabled)`),
-    'editing a preset changes the selected action label and steps without reassigning the physical button');
+    'editing a preset updates both list summaries and keeps the physical button assignment');
   await evaluate(`document.getElementById('discard-button').click();document.querySelector('[data-tab="macros"]').click()`);
   await evaluate(`openFeature('maps');fill('#macro-fields','機能名','地図の変更');document.getElementById('save-macro').click();`);
   await wait('!document.getElementById("macro-dialog").open && saved.macros[0].name==="地図の変更"');
@@ -816,11 +873,16 @@ try{
     document.querySelector('#macro-fields .open-shortcut').click();
     document.querySelector('#shortcut-modifiers [data-globe]').click();
     document.querySelector('#shortcut-keys [data-key="30"]').click();
-    document.getElementById('shortcut-apply').click();document.getElementById('save-macro').click()`);
+    document.getElementById('shortcut-apply').click();
+    macroDraft.steps.push({type:'wait',ms:750},{type:'text',text:'sample'},{type:'media',usage:226});
+    document.getElementById('save-macro').click()`);
   await wait('!document.getElementById("macro-dialog").open && saved.macros.length===7');
   check(state.macros.at(-1).name==='地球儀テスト' && state.macros.at(-1).steps[0].globe && state.macros.at(-1).steps[0].key===0 &&
-    await evaluate('document.querySelector("#macro-list li:last-child button").textContent==="地球儀テスト"'),
-    'saving closes the dialog and adds the saved name to the list');
+    await evaluate(`{
+      const row=document.querySelector('#macro-list li:last-child');
+      row.querySelector('strong').textContent==='地球儀テスト' &&
+      row.querySelector('.muted').textContent==='地球儀 → 待機 750 ms → 文字列（6文字） → ほか1ステップ';
+    }`),'saving adds a card that summarizes the first three steps and counts the rest');
   await evaluate(`openFeature('volume_up');document.getElementById('duplicate-macro').click();`);
   check(state.macros.length===7 && await evaluate(`document.getElementById('macro-dialog').open && macroGroup==='macros' &&
     macroDraft.id!=='volume_up' && macroDraft.name==='音量調整（コピー）' && macroDraft.steps[0].usage===226 &&
@@ -917,7 +979,7 @@ try{
     fill('#button-fields','ボタン名','復元後のボタン');document.getElementById('save-button').click();`);
   await wait('!document.getElementById("button-dialog").open');
   check(state.buttons.find(button=>button.id==='mode').name!=='復元後のボタン' &&
-    await evaluate(`document.querySelector('#button-list [data-button-id="mode"]').textContent==='復元後のボタン' && previewingConfig`),
+    await evaluate(`document.querySelector('#button-list [data-button-id="mode"] strong').textContent==='復元後のボタン' && previewingConfig`),
     'saving a button during restore updates the list and the import draft only');
   await evaluate(`chooseSetting('backup');`);
   const invalid=cloneJSON(imported);invalid.channels=[null,null];await writeFile(importFile,JSON.stringify(invalid));

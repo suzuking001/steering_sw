@@ -1,6 +1,9 @@
 {
   "name": "steering-switch-web",
   "private": true,
+  "scripts": {
+    "preview": "../scripts/test_native.sh --fixture > /dev/null && node ../scripts/test_web.mjs --preview"
+  },
   "devDependencies": {
     "terser": "5.44.1"
   }

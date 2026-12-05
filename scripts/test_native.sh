@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ ! -f .pio/libdeps/esp32dev/ArduinoJson/src/ArduinoJson.h ]]; then
+  echo 'ArduinoJson が見つかりません。先に pio pkg install -e esp32dev を実行してください。' >&2
+  exit 1
+fi
 mkdir -p .pio/native-tests
 c++ -std=c++17 -Wall -Wextra -Werror -g -fsanitize=address,undefined \
   -Iinclude -I.pio/libdeps/esp32dev/ArduinoJson/src \
