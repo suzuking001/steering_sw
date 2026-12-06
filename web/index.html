@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script>
 </head>
 <body>
-<header><div><p class="eyebrow">ESP32 · BLUETOOTH CONTROLLER</p><h1>Steering Switch</h1><p class="subtitle">ステアリングスイッチから端末を操作。</p></div><span class="badge" id="connection">未接続</span></header>
+<header><div><p class="eyebrow">ESP32 · BLUETOOTH CONTROLLER</p><h1>Steering Switch</h1><p class="subtitle">ステアリングスイッチから端末を操作。</p></div><button type="button" class="badge status-button" id="connection" aria-haspopup="dialog" disabled>未接続</button></header>
 <main>
 <section id="opening" class="panel login"><h2>設定画面を開いています…</h2><p id="opening-message">Wi-Fiに接続した端末から、そのまま設定できます。Webのパスワードは不要です。</p><button id="retry-connection" class="secondary" hidden>もう一度接続する</button></section>
 <details class="panel" id="connection-guide"><summary>かんたん接続ガイド · 普段はBluetoothだけ</summary>
@@ -17,7 +17,7 @@
 <p class="muted">タッチ端末で入力欄を選ぶと、キー送信を一時停止します。</p>
 </details>
 <div id="workspace" hidden>
-<div class="toolbar"><span id="device-name"></span><span id="output-state" class="badge"></span><button id="stop" type="button" class="secondary" hidden>送信を中止</button></div>
+<div class="toolbar"><span id="device-name"></span><button type="button" id="output-state" class="badge status-button" aria-haspopup="dialog" disabled>キー送信 確認中</button><button id="stop" type="button" class="secondary" hidden>送信を中止</button></div>
 <p id="input-mode-help" class="input-mode-help" role="status" hidden></p>
 <nav aria-label="設定カテゴリー"><button data-tab="buttons" class="selected">ボタン割当</button><button data-tab="macros">機能割当</button><button data-tab="settings">本体設定</button></nav>
 <section id="tab-buttons">
@@ -44,6 +44,15 @@
     <li><button type="button" class="secondary" data-setting="backup" aria-haspopup="dialog"><strong>バックアップとメンテナンス</strong><span id="backup-summary" class="muted"></span></button></li>
   </ul>
 </section>
+<dialog id="toggle-dialog" aria-labelledby="toggle-title" aria-describedby="toggle-warning">
+  <h2 id="toggle-title"></h2>
+  <p id="toggle-warning"></p>
+  <p id="toggle-feedback" class="form-feedback" role="status" hidden></p>
+  <div class="dialog-actions">
+    <button id="cancel-toggle" type="button" class="secondary" autofocus>キャンセル</button>
+    <button id="confirm-toggle" type="button"></button>
+  </div>
+</dialog>
 <dialog id="settings-dialog" class="assignment-dialog" aria-labelledby="settings-title">
   <div class="assignment-editor">
     <div id="settings-header" class="editor-header">

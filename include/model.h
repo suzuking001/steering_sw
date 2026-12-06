@@ -9,6 +9,7 @@
 
 namespace sw {
 constexpr int kChannels = 2, kMaxButtons = 32, kMaxMacros = 22, kVersion = 2;
+constexpr size_t kMaxCycleActions = 8;
 constexpr int kIdle = -1, kUnknown = -2;
 constexpr size_t kMaxBleNameBytes = 29;
 struct BleSettings {
@@ -25,6 +26,7 @@ struct Button {
   int channel = 0;
   double center = 0, tolerance = 100;
   std::string shortAction = "none", doubleAction = "none", longAction = "none";
+  std::vector<std::string> cycleActions;
 };
 struct Step {
   std::string type = "wait", text;
@@ -197,6 +199,10 @@ inline std::string validate(const Config& c) {
       return "ボタン中心値または許容幅が範囲外です";
     if (!isAction(c, b.shortAction) || !isAction(c, b.doubleAction) || !isAction(c, b.longAction)) return "操作の参照先がありません";
     if (isVolume(b.shortAction) && (b.doubleAction != "none" || b.longAction != "none")) return "音量ボタンのダブル・長押しは未割り当てにしてください";
+    if (b.cycleActions.size() > kMaxCycleActions) return "順番に実行する機能は8件までです";
+    for (const auto& action : b.cycleActions) {
+      if (action == "none" || !findAction(c, action)) return "順番に実行する機能の参照先がありません";
+    }
     if (overlap(b.center, b.tolerance, ch.idleCenter, ch.idleTolerance)) return "未押下範囲とボタンの判定範囲が重複しています: " + b.name;
     for (size_t j = 0; j < i; ++j) {
       const auto& other = c.buttons[j];
@@ -207,14 +213,20 @@ inline std::string validate(const Config& c) {
   return "";
 }
 enum class Gesture { Short, Double, Long, Repeat };
-using Emit = std::function<void(int, Gesture, const std::string&)>;
+using Emit = std::function<bool(int, Gesture, const std::string&)>;
 // All time comparisons use unsigned subtraction so millis() wrap is harmless.
 class GestureEngine {
   int candidate_ = kUnknown, stable_ = kUnknown, active_ = kIdle, pending_ = kIdle;
   uint32_t candidateAt_ = 0, pressedAt_ = 0, releasedAt_ = 0, lastRepeat_ = 0;
   bool armed_ = false, longSent_ = false, repeated_ = false;
+  uint8_t cycleNext_[kMaxButtons] = {};
  public:
-  void reset() { *this = GestureEngine(); }
+  void reset() {
+    candidate_ = stable_ = kUnknown;
+    active_ = pending_ = kIdle;
+    armed_ = false;
+  }
+  void resetCycles() { std::fill_n(cycleNext_, kMaxButtons, 0); }
   int stable() const { return stable_; }
   void update(uint32_t now, int candidate, const Config& cfg, const Emit& emit) {
     // Defer a pending single tap while its second press is held.
@@ -233,7 +245,12 @@ class GestureEngine {
         const int old = active_;
         const auto& b = cfg.buttons[old];
         active_ = kIdle;
-        if (!longSent_ && !isVolume(b.shortAction)) {
+        if (!b.cycleActions.empty()) {
+          auto& next = cycleNext_[old];
+          if (stable_ == kIdle && emit(old, Gesture::Short, b.cycleActions[next])) {
+            if (++next == b.cycleActions.size()) next = 0;
+          }
+        } else if (!longSent_ && !isVolume(b.shortAction)) {
           if (pending_ == old) {
             emit(old, Gesture::Double, b.doubleAction); pending_ = kIdle;
           } else if (b.doubleAction != "none") {
@@ -249,12 +266,12 @@ class GestureEngine {
         active_ = stable_; armed_ = false; pressedAt_ = now; lastRepeat_ = now;
         longSent_ = repeated_ = false;
         const auto& b = cfg.buttons[active_];
-        if (isVolume(b.shortAction)) emit(active_, Gesture::Short, b.shortAction);
+        if (b.cycleActions.empty() && isVolume(b.shortAction)) emit(active_, Gesture::Short, b.shortAction);
       }
     }
     if (active_ >= 0) {
       const auto& b = cfg.buttons[active_];
-      if (candidate != active_) return;
+      if (candidate != active_ || !b.cycleActions.empty()) return;
       if (isVolume(b.shortAction)) {
         if (uint32_t(now - pressedAt_) >= cfg.repeatDelayMs &&
             (!repeated_ || uint32_t(now - lastRepeat_) >= cfg.repeatMs)) {

@@ -36,7 +36,7 @@ let previewWifiReadyAt=0,previewBleReadyAt=0;
 let wifiScanReadyAt=0,wifiScanDropAck=false,wifiScanStallResult=false,lastWifiScanId='',wifiScanRuns=0;
 const wifiScanRequests=[];
 const wifiScanNetworks=[{ssid:'TestHome24',rssi:-42,open:false},{ssid:'車内 <Wi-Fi> & "SSID"',rssi:-69,open:true}];
-let rejectNextOrderSave=false;
+let rejectNextOrderSave=false,rejectNextEnableSave=false;
 let failStatus=false,statusDelayMs=0,wifiDisconnectCount=0,wifiLastDisconnectReason=0;
 const savedWifiRequests=[];
 let state=factoryConfig(),learning=null,learningAt=0,testedActions=[];
@@ -149,6 +149,9 @@ const server=http.createServer(async(req,res)=>{
         const patch=req.method==='PATCH';
         if(patch && (body.functionOrder || body.buttonOrder) && rejectNextOrderSave) {
           rejectNextOrderSave=false;reply(507,{error:'並び順を保存できませんでした'});return;
+        }
+        if(patch && rejectNextEnableSave && body.outputEnabled===true) {
+          rejectNextEnableSave=false;reply(507,{error:'キー送信の設定を保存できませんでした'});return;
         }
         const parsed=JSON.parse(execFileSync(binary,[patch?'--patch':'--validate'],{
           input:JSON.stringify(patch?{current:state,changes:body}:body),encoding:'utf8',stdio:['pipe','pipe','pipe'],
@@ -322,6 +325,9 @@ try{
   };`});
   await call('Emulation.setDeviceMetricsOverride',{width:1280,height:1000,deviceScaleFactor:1,mobile:false});
   await call('Page.navigate',{url});await wait('!document.getElementById("workspace").hidden && currentStatus !== undefined');
+  check(await evaluate(`document.getElementById('output-state').textContent==='キー送信 OFF' &&
+    !document.getElementById('output-state').disabled && !document.getElementById('connection').disabled`),
+    'both status buttons are available after reading the device settings');
   check(await evaluate('!document.getElementById("login-form") && !document.getElementById("admin-form") && !document.getElementById("logout")'),'local network opens settings without Web login or password controls');
   check(await evaluate(`{
     const rows = [...document.querySelectorAll('#button-list button')];
@@ -465,6 +471,7 @@ try{
   check(await evaluate(`document.getElementById('ble-encryption').textContent==='準備中' &&
     document.getElementById('ble-advertising').textContent==='接続済み' &&
     document.getElementById('connection').textContent==='BLE 暗号化待ち' &&
+    !document.getElementById('connection').disabled &&
     document.getElementById('ble-diagnostic').textContent.includes('暗号化エラー 0x6') &&
     document.getElementById('ble-keyboard').textContent==='準備中' && document.getElementById('ble-paired').textContent==='1台'`),
     'Bluetooth panel distinguishes the link, security, key services and saved pairings');
@@ -501,7 +508,18 @@ try{
   check(state.ble.name==='運転席 Steering' && !state.ble.enabled && await evaluate('document.getElementById("reconnect-ble").disabled'),
     'Bluetooth name and enable setting save from the Bluetooth card');
   bleAttached=bleEncrypted=true;
-  await evaluate(`fill('#ble-fields','端末に表示されるBluetooth名','Steering Switch');document.getElementById('ble-enabled-input').click();
+  await evaluate(`fill('#ble-fields','端末に表示されるBluetooth名','編集中のBluetooth名');
+    document.getElementById('close-settings').click();document.getElementById('connection').click();`);
+  check(!state.ble.enabled && await evaluate(`document.getElementById('toggle-dialog').matches(':modal') &&
+    document.getElementById('toggle-title').textContent.includes('BLE操作') &&
+    document.getElementById('toggle-warning').textContent.includes('再接続') &&
+    document.activeElement.id==='cancel-toggle'`), 'the disabled BLE badge warns about reconnecting and focuses cancel');
+  await evaluate(`document.getElementById('confirm-toggle').click();`);
+  await wait('!document.getElementById("toggle-dialog").open && document.getElementById("connection").textContent==="BLE 操作可能"');
+  check(state.ble.enabled && state.ble.name==='運転席 Steering' && !state.outputEnabled &&
+    await evaluate(`config.ble.name==='編集中のBluetooth名' && dirty && document.getElementById('ble-enabled-input').checked`),
+    'confirming BLE saves only the enable setting and keeps the unsaved name draft');
+  await evaluate(`chooseSetting('ble');fill('#ble-fields','端末に表示されるBluetooth名','Steering Switch');
     document.getElementById('save-ble').click();`);
   await wait('!dirty && document.getElementById("ble-state").textContent==="操作可能"');
   await evaluate(`chooseSetting('live');`);
@@ -634,6 +652,33 @@ try{
     await evaluate(`document.querySelector('#button-list [data-button-id="'+newButtonId+'"] .muted').textContent===
       '短押し 再生／一時停止 · ダブルクリック 次の曲 · 長押し 前の曲'`),
     'saving a learned button stores calibration and shows all three actions in the card');
+  await evaluate(`openButtonRow(newButtonId);document.getElementById('button-cycle-mode').click();
+    document.getElementById('add-cycle-action').click();document.getElementById('save-button').click();`);
+  check(await evaluate(`document.getElementById('button-dialog').open &&
+    document.querySelector('#button-feedback.error')?.textContent.includes('各回に実行する機能') &&
+    document.querySelector('#button-fields .button-actions').hidden`),
+    'cycle mode prompts for every slot and hides the ordinary gesture assignments');
+  await evaluate(`{
+    const fields = document.querySelectorAll('#button-cycle-fields select');
+    ['macro:maps','next','previous'].forEach((action,i)=>{
+      fields[i].value=action;fields[i].dispatchEvent(new Event('change'));
+    });
+    document.getElementById('save-button').click();
+  }`);
+  await wait('!document.getElementById("button-dialog").open && !dirty');
+  check(state.buttons[9].cycleActions.join(',')==='macro:maps,next,previous' &&
+    state.buttons[9].longAction==='previous' && await evaluate(`document.querySelector('[data-button-id="'+newButtonId+'"] .muted').textContent===
+      '順番に実行 · 地図 → 次の曲 → 前の曲 ↺'`), 'saving a cycle preserves its order and shows it on the assignment card');
+  await evaluate(`openButtonRow(newButtonId);`);
+  check(await evaluate(`document.getElementById('button-cycle-mode').checked &&
+    [...document.querySelectorAll('#button-cycle-fields select')].map(field=>field.value).join(',')==='macro:maps,next,previous' &&
+    clearMacroReference([buttonDraft],'maps')[0].cycleActions.join(',')==='next,previous'`),
+    'reopening restores the saved cycle and deleting a referenced function removes its slot');
+  await evaluate(`document.getElementById('button-cycle-mode').click();`);
+  check(await evaluate(`document.getElementById('button-cycle-fields').hidden &&
+    [...document.querySelectorAll('#button-fields .button-actions select')].map(field=>field.value).join(',')==='play_pause,next,previous'`),
+    'switching back to ordinary gestures restores the previous assignments');
+  await evaluate(`document.getElementById('discard-button').click();`);
   await evaluate(`openButtonRow(newButtonId);document.getElementById('delete-button').click();`);
   await wait('!document.getElementById("button-dialog").open && !config.buttons.some(button=>button.id===newButtonId) && !dirty');
   check(state.buttons.length===9,'confirmed deletion immediately removes the saved button');
@@ -719,10 +764,47 @@ try{
     document.getElementById('shortcut-test').click();`);
   await wait('document.getElementById("shortcut-feedback").textContent.includes("キー送信が無効")');
   check(testedMacros.length===0,'the keyboard test respects the saved key output setting');
-  await evaluate(`document.getElementById('shortcut-cancel').click();document.getElementById('discard-macro').click();chooseSetting('general');
-    document.getElementById('output-enabled-input').click();document.getElementById('save-general').click();`);
-  await wait('saved.outputEnabled && !saving');
-  await evaluate(`document.getElementById('close-settings').click();`);
+  await evaluate(`document.getElementById('shortcut-cancel').click();document.getElementById('discard-macro').click();
+    document.getElementById('output-state').click();`);
+  check(!state.outputEnabled && await evaluate(`document.getElementById('toggle-dialog').open &&
+    document.getElementById('toggle-warning').textContent.includes('校正')`), 'the key output warning opens before changing the saved setting');
+  await evaluate(`document.getElementById('cancel-toggle').click();`);
+  check(!state.outputEnabled && await evaluate(`!document.getElementById('toggle-dialog').open && document.activeElement.id==='output-state'`),
+    'cancel leaves key output off and returns focus to its status button');
+  rejectNextEnableSave=true;
+  await evaluate(`document.getElementById('output-state').click();document.getElementById('confirm-toggle').click();`);
+  await wait('document.querySelector("#toggle-feedback.error")?.textContent.includes("保存できませんでした")');
+  check(!state.outputEnabled && await evaluate(`document.getElementById('toggle-dialog').open && !document.getElementById('confirm-toggle').disabled`),
+    'a rejected key output save is shown in the dialog and can be retried');
+  await evaluate(`document.getElementById('confirm-toggle').click();`);
+  await wait('!document.getElementById("toggle-dialog").open && document.getElementById("output-state").textContent==="キー送信 ON"');
+  check(state.outputEnabled && await evaluate(`!document.getElementById('output-state').disabled && document.getElementById('output-enabled-input').checked && !dirty`),
+    'confirming key output saves the setting and updates both the badge and its checkbox');
+  await evaluate(`document.getElementById('output-state').click();`);
+  check(state.outputEnabled && await evaluate(`document.getElementById('toggle-dialog').open &&
+    document.getElementById('toggle-title').textContent==='キー送信を無効にしますか？' &&
+    document.getElementById('toggle-warning').textContent.includes('キー送信を停止') &&
+    document.getElementById('confirm-toggle').textContent==='無効にして保存'`), 'an enabled key output badge offers to stop sending');
+  await evaluate(`document.getElementById('cancel-toggle').click();`);
+  check(state.outputEnabled && await evaluate('!document.getElementById("toggle-dialog").open'),
+    'cancelling the disable confirmation keeps key output on');
+  await evaluate(`document.getElementById('output-state').click();document.getElementById('confirm-toggle').click();`);
+  await wait('!document.getElementById("toggle-dialog").open && document.getElementById("output-state").textContent==="キー送信 OFF"');
+  check(!state.outputEnabled && state.ble.enabled && await evaluate(`!document.getElementById('output-enabled-input').checked && !dirty`),
+    'disabling key output updates the setting without disabling BLE');
+  await evaluate(`document.getElementById('output-state').click();document.getElementById('confirm-toggle').click();`);
+  await wait('!document.getElementById("toggle-dialog").open && document.getElementById("output-state").textContent==="キー送信 ON"');
+  await evaluate(`document.getElementById('connection').click();`);
+  check(state.ble.enabled && await evaluate(`document.getElementById('toggle-dialog').open &&
+    document.getElementById('toggle-title').textContent==='BLE操作を無効にしますか？' &&
+    document.getElementById('toggle-warning').textContent.includes('接続を切り')`), 'an enabled BLE badge warns about disconnecting before saving');
+  await evaluate(`document.getElementById('confirm-toggle').click();`);
+  await wait('!document.getElementById("toggle-dialog").open && document.getElementById("connection").textContent==="BLE 無効"');
+  check(state.outputEnabled && !state.ble.enabled && state.ble.name==='Steering Switch' &&
+    await evaluate(`!document.getElementById('ble-enabled-input').checked && !currentStatus.bleConnected && !dirty`),
+    'disabling BLE disconnects while keeping the saved key output setting and BLE name');
+  await evaluate(`document.getElementById('connection').click();document.getElementById('confirm-toggle').click();`);
+  await wait('!document.getElementById("toggle-dialog").open && document.getElementById("connection").textContent==="BLE 操作可能"');
   await evaluate(`document.querySelector('[data-tab="macros"]').click();openFeature('eisu');
     document.querySelector('#macro-fields .open-shortcut').click();`);
   check(await evaluate(`const key=document.querySelector('#shortcut-keys [data-key="145"]');

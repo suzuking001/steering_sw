@@ -104,6 +104,7 @@ void Runtime::apply(const Config& cfg) {
   }
   if (!cfg.outputEnabled || !cfg.ble.enabled || cfg.powerOnAction != cfg_.powerOnAction) pendingPowerOn_ = false;
   runner_.cancel(); cfg_ = cfg; learning_ = Learning(); resetEngines();
+  for (auto& engine : engines_) engine.resetCycles();
   logLocked("設定を適用しました。未押下状態から再開します");
 }
 void Runtime::setAssignmentOrder(std::string buttonOrder, std::string functionOrder) {
@@ -238,8 +239,10 @@ void Runtime::tick() {
     if (canSend) {
       engines_[i].update(now, r.recognized, cfg_, [&](int b, Gesture g, const std::string& action) {
         String error;
-        if (!actionLocked(action, error) && g != Gesture::Repeat)
+        const bool accepted = actionLocked(action, error);
+        if (!accepted && g != Gesture::Repeat)
           logLocked(String(cfg_.buttons[b].name.c_str()) + ": " + error);
+        return accepted;
       });
     } else engines_[i].reset();
   }

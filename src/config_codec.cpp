@@ -149,6 +149,10 @@ void toJson(const Config& c, JsonObject o, bool includeDefaults) {
     auto a = buttons.add<JsonObject>();
     a["id"] = b.id; a["name"] = b.name; a["channel"] = b.channel; a["center"] = b.center; a["tolerance"] = b.tolerance;
     a["shortAction"] = b.shortAction; a["doubleAction"] = b.doubleAction; a["longAction"] = b.longAction;
+    if (!b.cycleActions.empty()) {
+      auto cycle = a["cycleActions"].to<JsonArray>();
+      for (const auto& action : b.cycleActions) cycle.add(action);
+    }
   }
   auto macros = o["macros"].to<JsonArray>();
   for (const auto& m : c.macros) writeMacro(m, macros);
@@ -255,7 +259,16 @@ bool fromJson(JsonVariantConst in, Config& result, std::string& error) {
     if (!str(a["id"], b.id, 24) || !str(a["name"], b.name, 96) || !integer(a["channel"], b.channel) ||
         !number(a["center"], b.center) || !number(a["tolerance"], b.tolerance) ||
         !str(a["shortAction"], b.shortAction, 32) || !str(a["doubleAction"], b.doubleAction, 32) || !str(a["longAction"], b.longAction, 32)) return fail();
-    c.buttons.push_back(b);
+    const auto cycle = a["cycleActions"];
+    if (!legacy && !cycle.isUnbound()) {
+      if (!cycle.is<JsonArrayConst>() || cycle.size() > kMaxCycleActions) return fail();
+      for (const auto value : cycle.as<JsonArrayConst>()) {
+        std::string action;
+        if (!str(value, action, 32)) return fail();
+        b.cycleActions.push_back(std::move(action));
+      }
+    }
+    c.buttons.push_back(std::move(b));
   }
   const auto functions = in["functions"];
   const auto functionLimit = std::size(kFunctionPresets) + (legacy ? std::size(retiredFunctions) : 0);

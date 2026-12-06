@@ -36,6 +36,7 @@ JsonDocument releaseFixture() {
 struct Harness {
   Config cfg = defaults(); GestureEngine engine;
   uint32_t now = 0;
+  bool accept = true;
   std::vector<std::pair<Gesture,std::string>> events;
   Harness() {
     cfg.buttons[0].shortAction = "play_pause";
@@ -45,7 +46,10 @@ struct Harness {
   }
   void feed(int candidate, uint32_t duration) {
     for (uint32_t t = 0; t < duration; t += 5, now += 5)
-      engine.update(now, candidate, cfg, [&](int, Gesture g, const std::string& a) { if(a!="none") events.emplace_back(g,a); });
+      engine.update(now, candidate, cfg, [&](int, Gesture g, const std::string& a) {
+        if (accept && a!="none") events.emplace_back(g,a);
+        return accept;
+      });
   }
   void idle(uint32_t duration=50) { feed(kIdle,duration); }
 };
@@ -406,6 +410,26 @@ int main(int argc,char** argv) {
     for(int mutation=0;mutation<5;++mutation){JsonDocument d;toJson(defaults(),d.to<JsonObject>());if(mutation==0)d["timing"]["longMs"]="800";if(mutation==1)d["version"]=kVersion+1;if(mutation==2)d["channels"][0]["pullup"]=nullptr;if(mutation==3)d.remove("buttons");if(mutation==4)d["timing"]["longMs"]=800.5;Config out;std::string err;require(!fromJson(d.as<JsonVariantConst>(),out,err),"accepted invalid JSON");}
   });
   test("JSON rejects embedded NUL in identifiers",[]{JsonDocument d;toJson(defaults(),d.to<JsonObject>());std::string bad("x\0y",3);d["buttons"][0]["id"]=bad;Config out;std::string err;require(!fromJson(d.as<JsonVariantConst>(),out,err),"accepted NUL");});
+  test("button cycles round-trip in order and validate each action",[]{
+    auto c=defaults();
+    c.buttons[0].cycleActions={"next","previous","play_pause"};
+    JsonDocument d;
+    toJson(c,d.to<JsonObject>(),false);
+    Config out;
+    std::string error;
+    auto decode=[&]{return fromJson(d.as<JsonVariantConst>(),out,error);};
+    require(decode() && out.buttons[0].cycleActions==c.buttons[0].cycleActions &&
+            out.buttons[1].cycleActions.empty(),"cycle lost or old button gained a cycle");
+    d["buttons"][0]["cycleActions"][1]="macro:missing";
+    require(!decode(),"missing cycle function accepted");
+    d["buttons"][0]["cycleActions"][1]="none";
+    require(!decode(),"unassigned cycle entry accepted");
+    auto cycle=d["buttons"][0]["cycleActions"].to<JsonArray>();
+    for (size_t i=0;i<=kMaxCycleActions;++i) cycle.add("next");
+    require(!decode(),"oversized cycle accepted");
+    d["buttons"][0]["cycleActions"]=nullptr;
+    require(!decode(),"null cycle accepted");
+  });
   test("JSON excludes secrets and requires the custom macro list",[]{JsonDocument d;toJson(defaults(),d.to<JsonObject>());require(d["passcode"].isNull()&&d["wifiPassword"].isNull()&&d["adminPassword"].isNull(),"secret field");d.remove("macros");Config out;std::string err;require(!fromJson(d.as<JsonVariantConst>(),out,err),"missing macro list accepted");});
   test("same-channel overlap rejected, cross-channel centers allowed",[]{auto c=defaults();c.buttons[1].center=c.buttons[0].center;require(!validate(c).empty(),"overlap accepted");c=defaults();c.buttons[0].center=c.buttons[3].center;require(validate(c).empty(),"cross channel rejected");});
   test("idle overlap, duplicate IDs, invalid channels and nonfinite values rejected",[]{auto c=defaults();c.buttons[0].center=c.channels[0].idleCenter;require(!validate(c).empty(),"idle overlap");c=defaults();c.buttons[0].id=c.buttons[1].id;require(!validate(c).empty(),"duplicate id");c=defaults();c.buttons[0].channel=2;require(!validate(c).empty(),"channel");c=defaults();c.channels[0].pullup=NAN;require(!validate(c).empty(),"NaN");});
@@ -473,6 +497,30 @@ int main(int argc,char** argv) {
   test("invalid samples cancel pending input rather than generating a tap",[]{Harness h;h.idle();h.feed(0,100);h.feed(kUnknown,200);h.idle(500);require(h.events.empty(),"invalid release generated action");});
   test("direct button transition requires a neutral release",[]{Harness h;h.idle();h.feed(0,100);h.feed(1,1000);h.idle(500);require(h.events.size()==1&&h.events[0].second=="play_pause","direct transition triggered second");});
   test("reset discards pending tap and requires neutral",[]{Harness h;h.idle();h.feed(6,100);h.idle(50);h.engine.reset();h.feed(6,1500);require(h.events.empty(),"reset replay");h.idle(500);require(h.events.empty(),"reset release triggered");});
+  test("button cycles run once per release and wrap independently",[]{
+    Harness h;
+    h.cfg.buttons[6].cycleActions={"next","previous","play_pause"};
+    h.cfg.buttons[4].cycleActions={"volume_up","volume_down"};
+    h.idle();
+    h.feed(6,1200);
+    require(h.events.empty(),"held button triggered a long action");
+    h.idle();
+    for (int button : {4,6,6,4,6}) { h.feed(button,50); h.idle(); }
+    const std::vector<std::pair<Gesture,std::string>> expected={{Gesture::Short,"next"},{Gesture::Short,"volume_up"},
+      {Gesture::Short,"previous"},{Gesture::Short,"play_pause"},{Gesture::Short,"volume_down"},{Gesture::Short,"next"}};
+    require(h.events==expected,"button cycle skipped, repeated or failed to wrap");
+  });
+  test("button cycles ignore rejected sends and invalid releases",[]{
+    Harness h;
+    h.cfg.buttons[6].cycleActions={"next","previous"};
+    h.idle(); h.feed(6,50); h.idle();
+    h.accept=false; h.feed(6,50); h.idle();
+    h.accept=true; h.feed(6,50); h.feed(kUnknown,50); h.idle();
+    h.engine.reset(); h.idle(); h.feed(6,50); h.idle();
+    require(h.events.size()==2 && h.events.back().second=="previous","next function was lost during a rejected send or pause");
+    h.engine.resetCycles(); h.feed(6,50); h.idle();
+    require(h.events.size()==3 && h.events.back().second=="next","configuration reset did not restart the cycle");
+  });
   test("millis wrap preserves long and repeat timing",[]{Harness h;h.now=UINT32_MAX-200;h.idle();h.feed(6,1000);h.idle(500);require(h.events.size()==1&&h.events[0].second=="play_pause","wrap");});
   test("power detection emits once per stable ON and OFF", [] {
     PowerDetector detector;

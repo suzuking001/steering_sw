@@ -6,6 +6,7 @@ let histories = [[], [], []], learningButton = null, polling = false, lastReadin
 let capturedReading = null, applyingCapture = false, previewingConfig = false;
 let pollTimer, readingTimer, liveMonitorVisible = !('IntersectionObserver' in window);
 let lastStatusAt = -Infinity, pollStartedAt = 0, samplingPaused = false;
+let statusAvailable = false, statusToggle;
 let chartClock, chartCursor = null;
 const freshReadingMs = 1500;
 const statusTimeoutMs = 3000;
@@ -61,6 +62,19 @@ function setText(id, value) {
   const node = $(id);
   if (node.textContent !== value) node.textContent = value;
 }
+function setStatusBadge(id, label, good) {
+  setText(id, label);
+  $(id).classList.toggle('good', good);
+  $(id).classList.toggle('warn', !good);
+}
+function statusEnabled(id) {
+  return id === 'output-state' ? currentStatus?.outputEnabled : currentStatus?.ble?.enabled;
+}
+function refreshStatusButtons() {
+  const canChange = statusAvailable && !saving && !previewingConfig && !currentStatus?.learning?.active;
+  $('output-state').disabled = !canChange || typeof statusEnabled('output-state') !== 'boolean';
+  $('connection').disabled = !canChange || typeof statusEnabled('connection') !== 'boolean';
+}
 function hasChanges() { return dirty || hasButtonEdits() || hasMacroEdits() || wifiDirty || previewingConfig || saving || wifiSaving; }
 function unsavedParts() {
   const labels = Object.values(settingsGroups).filter(group => group[1].some(changed)).map(group => group[0]);
@@ -89,6 +103,7 @@ function refreshDirty() {
   $('save-button').disabled = $('discard-button').disabled = $('button-editor-fields').disabled = saving;
   $('save-macro').disabled = $('discard-macro').disabled = $('macro-editor-fields').disabled = saving;
   $('duplicate-macro').disabled = saving || macroDeleting || config?.macros.length >= maxMacros;
+  refreshStatusButtons();
   renderSettingsSummaries();
 }
 function setDirty() { refreshDirty(); }
@@ -129,6 +144,7 @@ async function saveConfig(fields, replace = false) {
     const result = replace ? await api('config','PUT',{...submitted, version:config.version, ssid:saved.ssid}) :
       await api('config','PATCH',submitted);
     Object.assign(saved, submitted);
+    statusAvailable = false;
     void poll();
     return result;
   } finally {
@@ -208,6 +224,7 @@ async function connectWorkspace() {
 }
 async function openWorkspace() {
   config = await api('config'); saved = clone(config); histories = [[],[],[]];
+  statusAvailable = false;
   chartClock = undefined; chartCursor = null; lastReadingAt = -Infinity;
   renderSavedWifiProfiles([]);
   wifiEditSsid = saved.ssid;
@@ -272,6 +289,60 @@ function openSettings(button) {
   dialog.showModal();
   $('settings-panels').scrollTop = 0;
   if (monitorOpen()) void poll();
+}
+function openStatusToggle(button) {
+  const dialog = $('toggle-dialog');
+  if (button.disabled || dialog.open) return;
+  const enabled = !statusEnabled(button.id);
+  statusToggle = {id:button.id, enabled};
+  const output = button.id === 'output-state';
+  const name = output ? 'キー送信' : 'BLE操作';
+  const action = enabled ? '有効' : '無効';
+  const warnings = output ? {
+    on: 'ステアリングスイッチの操作で、Bluetooth接続先にキーが送信されます。停車中に、校正が済み、ボタンを押していないときに反応しないことを確認してください。',
+    off: 'ステアリングスイッチからBluetooth接続先へのキー送信を停止します。',
+  } : {
+    on: 'ペアリング済みの端末が自動で再接続することがあります。キー送信がONの場合、接続後はステアリングスイッチからキーを送信できます。',
+    off: '接続中のBluetooth端末との接続を切り、ステアリングスイッチでの操作を停止します。',
+  };
+  setText('toggle-title', `${name}を${action}にしますか？`);
+  setText('toggle-warning', warnings[enabled?'on':'off']);
+  setText('confirm-toggle', `${action}にして保存`);
+  $('toggle-feedback').hidden = true;
+  button.focus();
+  dialog.showModal();
+}
+async function confirmStatusToggle() {
+  const dialog = $('toggle-dialog');
+  const feedbackId = 'toggle-feedback';
+  if (!dialog.open || $('confirm-toggle').disabled) return;
+  const {id, enabled} = statusToggle;
+  $(feedbackId).hidden = false;
+  if ($(id).disabled || statusEnabled(id) === enabled) {
+    feedback(feedbackId, '設定を変更できません。閉じてから本体の状態を確認してください。', 'error');
+    return;
+  }
+  const output = id === 'output-state';
+  const keepDraftName = config.ble.name !== saved.ble.name;
+  const fields = output ? {outputEnabled:enabled} : {ble:{name:currentStatus.ble.name, enabled}};
+  $('confirm-toggle').disabled = $('cancel-toggle').disabled = true;
+  feedback(feedbackId, '保存中…');
+  try {
+    const result = await saveConfig(fields);
+    if (output) {
+      config.outputEnabled = $('output-enabled-input').checked = enabled;
+    } else {
+      config.ble.enabled = $('ble-enabled-input').checked = enabled;
+      if (!keepDraftName) config.ble.name = $('ble-name-input').value = fields.ble.name;
+    }
+    refreshDirty();
+    dialog.close();
+    note(result.message);
+  } catch (error) {
+    feedback(feedbackId, error.message, 'error');
+  } finally {
+    $('confirm-toggle').disabled = $('cancel-toggle').disabled = false;
+  }
 }
 function renderBleFields() {
   $('ble-fields').replaceChildren(
@@ -489,7 +560,7 @@ async function applyLearning() {
   $('close-learn').disabled = true;
   refreshDirty();
   try {
-    Object.assign(button, await storeButton(learned));
+    Object.assign(button, clone(await storeButton(learned)));
     $('learn-dialog').close();
     setText('button-title','ボタンの詳細設定');
     renderButtonEditor();
@@ -509,6 +580,7 @@ function channelHasSpace(channel, except) {
 }
 const macroAction = id => 'macro:'+id;
 const buttonPresses = [['shortAction','短押し'],['doubleAction','ダブルクリック'],['longAction','長押し']];
+const maxCycleActions = 8;
 const powerLockOption = ['power_lock','画面ロック（標準）'];
 function actionOptions() {
   return [['none','未割り当て'],...config.functions.map(m=>[m.id,m.name]),
@@ -557,6 +629,10 @@ async function sendTest(payload) {
 function buttonSummary(button, actionNames) {
   const unassigned = actionNames.get('none');
   if (button.power) return actionNames.get(config.powerActions[button.power]) ?? unassigned;
+  if (button.cycleActions?.length) {
+    const actions = button.cycleActions.map(action=>actionNames.get(action) ?? unassigned);
+    return `順番に実行 · ${actions.join(' → ')} ↺`;
+  }
 
   const actions = buttonPresses.filter(([key])=>button[key]!=='none' && actionNames.has(button[key]));
   const assigned = actions.map(([key,label])=>`${label} ${actionNames.get(button[key])}`).join(' · ');
@@ -606,6 +682,7 @@ function closeButton() {
 }
 async function storeButton(button) {
   const updated = {...button};
+  if (updated.cycleActions?.includes('none')) throw new Error('各回に実行する機能を選んでください。');
   if (!config.buttons.some(item=>item.id===button.id)) {
     updated.name = button.name.trim();
     if (!updated.name) throw new Error('ボタン名を入力してください。');
@@ -678,6 +755,32 @@ function renderPowerButtonEditor() {
   $('delete-button').hidden = true;
   $('button-fields').replaceChildren(el('div',{class:'field-with-action'},action,test));
 }
+function renderCycleActions(container, button, options) {
+  const cycle = button.cycleActions;
+  const rows = cycle.map((action, index)=>{
+    const label = `${index+1}回目`;
+    const test = el('button',{type:'button',class:'secondary','aria-label':`${label}の機能をテスト`,
+      disabled:action==='none',onclick:()=>testAction(cycle[index])},'テスト');
+    const remove = el('button',{type:'button',class:'secondary','aria-label':`${label}を削除`,disabled:cycle.length===1,
+      onclick:()=>{
+        cycle.splice(index,1);
+        renderCycleActions(container,button,options);
+        container.querySelectorAll('select')[Math.min(index,cycle.length-1)].focus();
+      }},'削除');
+    const selection = selectField(label,options,action,value=>{
+      cycle[index] = value;
+      test.disabled = value==='none';
+    });
+    return el('div',{class:'field-with-action'},selection,test,remove);
+  });
+  const add = el('button',{type:'button',class:'secondary',id:'add-cycle-action',disabled:cycle.length>=maxCycleActions,
+    onclick:()=>{
+      cycle.push('none');
+      renderCycleActions(container,button,options);
+      container.querySelectorAll('select')[cycle.length-1].focus();
+    }},'順番を追加');
+  container.replaceChildren(el('p',{class:'muted'},'最後の次は1回目に戻ります。'),...rows,add);
+}
 function renderButtonEditor() {
   const button = buttonDraft;
   const labels = config.channels.map((_,index)=>[index, channelName(index)]);
@@ -718,10 +821,24 @@ function renderButtonEditor() {
     fields.push({key, select:action.querySelector('select'), test});
     actions.append(el('div',{class:'field-with-action'},action,test));
   }
+  const cycle = el('div',{id:'button-cycle-fields',class:'button-actions cycle-actions'});
+  const updateMode = () => {
+    actions.hidden = !!button.cycleActions?.length;
+    cycle.hidden = !actions.hidden;
+    if (cycle.hidden) cycle.replaceChildren();
+    else renderCycleActions(cycle,button,options);
+  };
+  const mode = el('label',{class:'check'},el('input',{type:'checkbox',id:'button-cycle-mode',checked:!!button.cycleActions?.length,
+    onchange:event=>{
+      if (event.target.checked) button.cycleActions = [button.shortAction,'none'];
+      else delete button.cycleActions;
+      updateMode();
+    }}),'押すたびに機能を切り替える');
   updateActions();
+  updateMode();
   updateSaveLabel();
   $('delete-button').hidden = !config.buttons.some(item=>item.id===button.id);
-  $('button-fields').replaceChildren(field('ボタン名',button,'name','text',{id:'button-name-input',maxlength:32}), actions,
+  $('button-fields').replaceChildren(field('ボタン名',button,'name','text',{id:'button-name-input',maxlength:32}), mode, actions, cycle,
     el('div',{class:'field-with-action'},channel,el('button',{type:'button',id:'learn-button',onclick:()=>openLearning(button)},'学習')),
     el('div',{class:'fields'},center,field('許容幅 ±',button,'tolerance','number',{min:0.1,step:'any'})),unit);
 }
@@ -840,9 +957,16 @@ async function testShortcut(delay) {
   }
 }
 function clearMacroReference(buttons, id) {
+  const reference = macroAction(id);
   return buttons.map(button => {
     const updated = {...button};
-    for (const key of ['shortAction','doubleAction','longAction']) if (updated[key] === 'macro:'+id) updated[key] = 'none';
+    let clearedCycle = false;
+    if (button.cycleActions?.includes(reference)) {
+      updated.cycleActions = button.cycleActions.filter(action=>action!==reference);
+      clearedCycle = updated.cycleActions.length===0;
+      if (clearedCycle) delete updated.cycleActions;
+    }
+    for (const [key] of buttonPresses) if (clearedCycle || updated[key]===reference) updated[key] = 'none';
     return updated;
   });
 }
@@ -1666,12 +1790,12 @@ async function poll(force = true) {
     $('stop').hidden = $('stop-button-test').hidden = s.busy !== true;
     samplingPaused = !s.readings && !!s.firmware;
     if (samplingPaused) {
+      statusAvailable = false;
       clearTimeout(readingTimer);
       lastReadingAt = -Infinity;
       showLiveConnection('ファームウェアの処理中');
       currentStatus = {...currentStatus, firmware:s.firmware, wifiConnected:s.wifiConnected, ble:null, bleSuspended:true, bleConnected:false, bleReady:false};
-      $('connection').textContent='BLE 一時停止';
-      $('connection').className='badge warn';
+      setStatusBadge('connection','BLE 一時停止',false);
       renderFirmware(currentStatus);
       renderBle(currentStatus);
       renderSettingsSummaries();
@@ -1679,18 +1803,15 @@ async function poll(force = true) {
     }
     currentStatus=s;
     acceptReadings(s);
-    setText('connection',s.ble?.enabled===false?'BLE 無効':s.bleSuspended?'BLE 一時停止':s.bleReady?'BLE 操作可能':s.bleConnected?(s.ble?.encrypted?'BLE キー通知待ち':'BLE 暗号化待ち'):'BLE 未接続');
-    const connectionClass='badge '+(s.bleReady?'good':'warn');
-    if ($('connection').className!==connectionClass) $('connection').className=connectionClass;
+    setStatusBadge('connection', s.ble?.enabled===false?'BLE 無効':s.bleSuspended?'BLE 一時停止':s.bleReady?'BLE 操作可能':s.bleConnected?(s.ble?.encrypted?'BLE キー通知待ち':'BLE 暗号化待ち'):'BLE 未接続', s.bleReady === true);
     renderInputMode();
-    setText('output-state', !s.outputEnabled?'キー送信 OFF':s.inputModePaused?'キー送信 一時停止':'キー送信 ON');
-    const outputClass='badge '+(s.outputEnabled&&!s.inputModePaused?'good':'warn');
-    if ($('output-state').className!==outputClass) $('output-state').className=outputClass;
+    setStatusBadge('output-state', !s.outputEnabled?'キー送信 OFF':s.inputModePaused?'キー送信 一時停止':'キー送信 ON', !!s.outputEnabled && !s.inputModePaused);
     if (includeLogs) renderOperationLogs(s);
     wifiStatus(s);
     renderFirmware(s);
     renderBle(s);
     renderSettingsSummaries();
+    statusAvailable = true;
   } catch(error) {
     failed = true;
     clearTimeout(readingTimer);
@@ -1699,17 +1820,18 @@ async function poll(force = true) {
       showLiveConnection(error.status===409 ? 'ファームウェアの処理中' : '測定データの通信待ち');
       lastStatusAt = -Infinity;
     } else {
+      statusAvailable = false;
       showLiveConnection('測定データの通信待ち');
       $('stop').hidden=true;
       renderBle(currentStatus,false);
-      $('connection').textContent='本体との通信待ち';
-      $('connection').className='badge warn';
+      setStatusBadge('connection','本体との通信待ち',false);
       $('wifi-connection-state').classList.add('stale');
       $('wifi-status-wait').hidden = false;
       renderSettingsSummaries();
     }
   } finally {
     polling=false;
+    refreshStatusButtons();
     if (!document.hidden) renderLearning();
     schedulePoll(failed);
   }
@@ -1796,6 +1918,14 @@ for(const button of document.querySelectorAll('nav button'))button.addEventListe
 for (const button of document.querySelectorAll('[data-setting]')) {
   button.addEventListener('click',()=>openSettings(button));
 }
+for (const button of document.querySelectorAll('.status-button')) {
+  button.addEventListener('click',()=>openStatusToggle(button));
+}
+$('confirm-toggle').addEventListener('click',confirmStatusToggle);
+$('cancel-toggle').addEventListener('click',()=>$('toggle-dialog').close());
+$('toggle-dialog').addEventListener('cancel',event=>{
+  if ($('confirm-toggle').disabled) event.preventDefault();
+});
 $('close-settings').addEventListener('click',()=>$('settings-dialog').close());
 $('settings-dialog').addEventListener('close',()=>{
   if ($('settings-dialog').open) return;

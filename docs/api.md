@@ -68,7 +68,7 @@ APIは同一機器の `/api/` 以下でJSONを使用します。設定用Wi-Fi�
 - `outputEnabled`: 通常のキー送信を有効にする真偽値。初期値false。
 - `ble`: 端末に表示する `name`（UTF-8で29バイトまで）と `enabled`。旧設定の読み込み時は初期値の `Steering Switch` と `true` を使用します。既存の本体へ旧バックアップを読み込む場合は現在のBluetooth設定を引き継ぎます。
 - `channels`: 2要素。各要素は `name`, `mode` (`mv` / `adc` / `ohm`), `pullup` (Ω), `supplyMv` (mV), `idleCenter`, `idleTolerance`, `hysteresis`。
-- `buttons`: 最大32要素、各系統16まで。各要素は `id`, `name`, `channel` (0 / 1), `center`, `tolerance`, `shortAction`, `doubleAction`, `longAction`。
+- `buttons`: 最大32要素、各系統16まで。各要素は `id`, `name`, `channel` (0 / 1), `center`, `tolerance`, `shortAction`, `doubleAction`, `longAction`。任意の `cycleActions` に実行順で1〜8件の機能IDを指定すると、ボタンを離すたびに次の機能を実行します。最後の次は先頭に戻ります。循環中は短押し・ダブルクリック・長押しの割当を使いません。`cycleActions` が空か省略されたボタンは通常の押し方で判定します。
 - `macros`: 自作機能は最大22件。各要素は `id`, `name`, `steps`（1〜32要素）。
 - `functions`: 音量＋、音量－、再生／一時停止、次の曲、前の曲の5件。要素の形式は `macros` と同じで、`id` は固定。設定の読み込み時に欠けている機能は初期値を補い、バックアップにはここで変更した機能だけを含める。
 - `buttonOrder`: ボタン一覧の表示順。ボタンIDをカンマで区切った文字列。電源ON・OFFのIDは `power:on` と `power:off`。省略または空の場合は初期順で表示し、新しい項目は末尾に追加する。

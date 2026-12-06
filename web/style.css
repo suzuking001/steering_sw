@@ -2,6 +2,10 @@
 
 .save-state,.connection-state,.form-feedback{padding:10px 12px;border-radius:8px;background:#edf4f7;font-size:.9rem;overflow-wrap:anywhere}.save-state.good,.connection-state.good,.form-feedback.good{background:#dcefe5;color:#17644b}.connection-state.error,.form-feedback.error{background:#fff0ec;color:#913a31}.lan-access{padding:16px;border:1px solid #9cd0c8;border-radius:10px;background:#eef8f5;margin:15px 0}.lan-access strong,.lan-access a{display:block}.lan-access a{font-size:1.35rem;font-weight:700;color:#106c72;overflow-wrap:anywhere;margin:10px 0}.lan-access button{margin-bottom:10px}.lan-access p{margin:0}
 
+.status-button { min-height: 44px; }
+.status-button:enabled { border-color: currentColor; text-decoration: underline; text-underline-offset: .18em; }
+.status-button:disabled { opacity: 1; filter: none; }
+
 .input-mode-help {
   padding: 8px 12px;
   background: #edf4f7;
@@ -54,6 +58,9 @@
   display: grid;
   gap: 9px;
 }
+.cycle-actions .field-with-action { grid-template-columns: minmax(0, 1fr) auto auto; }
+.cycle-actions > p { margin: 0; }
+.cycle-actions > button { justify-self: start; }
 .field-with-action {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
